@@ -1,3 +1,5 @@
+> Current status: see [STATUS.md](STATUS.md). The limitations below about read-only workspaces, spawn approval and audit-failure handling are resolved there.
+
 > Updated gateway implementation and tests: see [egress.md](egress.md). Earlier limitations below record prior validation stages.
 
 # Guard validation and outstanding security work

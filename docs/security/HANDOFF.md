@@ -1,4 +1,4 @@
-> Historical Claude handoff. Subsequent implementation and evidence are in VALIDATION-2026-11-10.md, runtime-integration.md and egress.md. The transport and fixed inference gateway described as missing below now exist.
+> Historical Claude handoff; current status is in STATUS.md. Subsequent implementation and evidence are in VALIDATION-2026-11-10.md, runtime-integration.md and egress.md. The transport and fixed inference gateway described as missing below now exist.
 
 # Cerynth Guard (Person 2): handoff & status
 

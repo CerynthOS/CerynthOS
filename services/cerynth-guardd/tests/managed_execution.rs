@@ -83,6 +83,7 @@ async fn managed_execution_and_cleanup() {
             harness: Some("contract-test".into()),
         },
         remotes: BTreeMap::new(),
+        spawn_approval: None,
     };
     assert!(matches!(
         client

@@ -37,6 +37,18 @@ A capability is a typed grant attached to a session.
 `*` only as a trailing wildcard. `workspace` is a symbolic target that
 resolves to the session's workspace path.
 
+Filesystem and GPU grants become mounts for the sandbox lifetime, so a mount
+can't ask for approval per operation. Profiles with `deny`/`approval` on
+`fs.read`, `fs.write` or `gpu.use` are rejected, with one exception:
+
+```json
+{ "kind": "fs.write", "target": "workspace", "mode": "deny" }
+```
+
+mounts the workspace **read-only** (bind mount and Landlock both enforce it),
+for review, analysis and research agents. Without it the workspace is
+read-write.
+
 ## ActionRequest (caller → Guard)
 
 ```json
@@ -93,6 +105,12 @@ track.
 If Guard is unavailable, callers **must** treat the result as `deny` with
 `reason: guard_unavailable`. They must not fall back to allow.
 
+Guard itself fails closed when it can't audit: if the record of a decision,
+registration or launch can't be written, an allow or pending approval
+becomes `deny` / `guard_unavailable`, a registration is rolled back and a
+launch profile is refused. The audit log carries a `<log>.head` checkpoint,
+so a truncated log fails `VerifyAudit` and guardd refuses to start on it.
+
 ## Approval flow
 
 ```
@@ -113,6 +131,27 @@ v1beta1 topic, because they turn into policy and need their own review.
 
 The digest is SHA-256 over the canonical JSON (sorted keys, no whitespace) of
 `{session_id, action}`. The desktop shows `summary`, but approves `digest`.
+
+### Spawn approval (child sessions)
+
+When a parent's `session.spawn` grant has `mode: approval`, a child
+`RegisterSession` (trusted socket only) registers **nothing** and returns a
+`decision` response instead of `ok`:
+
+```
+agentd ──RegisterSession{child}──▶ guardd ──decision: approval_required (action session.spawn,
+                                              session_id = parent, approval.approval_id)──▶ agentd
+desktop ──Approve{approval_id, digest}──▶ guardd   (shown in PendingApprovals like any approval)
+agentd ──RegisterSession{same child, spawn_approval: approval_id}──▶ guardd ──ok
+```
+
+The action's `args` carry the child's id, harness, workspace, capabilities,
+remotes and a digest of the whole registration, so the approval is bound to
+that exact child: a different child, wider capabilities or another workspace
+is refused with `approval_mismatch`. The approval is single-use and all the
+usual delegation checks (known parent, spawn limit, capability and remote
+subset) still run first; an over-wide child is rejected before any approval
+is created. `spawn_approval` is an optional, additive field of `Registration`.
 
 ## Events (`CerynthEvent` payloads, envelope owned by P4)
 

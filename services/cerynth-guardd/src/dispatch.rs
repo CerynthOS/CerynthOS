@@ -71,7 +71,12 @@ pub async fn dispatch(guard: &Arc<Guard>, caller: Caller, req: Request) -> Respo
 
     match req {
         Request::RegisterSession { registration } => match guard.register(registration) {
-            Ok(()) => Response::Ok,
+            Ok(crate::state::Registered::Registered) => Response::Ok,
+            // Nothing was registered: the desktop must approve, then the
+            // runtime repeats the registration with `spawn_approval`.
+            Ok(crate::state::Registered::NeedsApproval(decision)) => Response::Decision {
+                decision: *decision,
+            },
             Err((r, m)) => denied(r, m),
         },
         Request::EndSession { session_id } => {
@@ -106,6 +111,7 @@ pub async fn dispatch(guard: &Arc<Guard>, caller: Caller, req: Request) -> Respo
                 records: v.records,
                 last_hash: v.last_hash,
             },
+            // Also covers truncation against the `<log>.head` checkpoint.
             Err(e) => Response::error("audit_broken", e.to_string()),
         },
         Request::Status => {

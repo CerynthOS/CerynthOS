@@ -94,11 +94,65 @@ fn summary(req: &ActionRequest) -> String {
                 req.action.target
             )
         }
+        CapabilityKind::SessionSpawn => {
+            let caps = req
+                .action
+                .args
+                .get("capabilities")
+                .and_then(|c| c.as_array())
+                .map_or(0, Vec::len);
+            let harness = req
+                .action
+                .args
+                .get("harness")
+                .and_then(|h| h.as_str())
+                .unwrap_or("agent");
+            format!("Spawn a child {harness} session with {caps} capabilities")
+        }
         CapabilityKind::NetEgress => format!("Connect to {}", req.action.target),
         CapabilityKind::FsWrite => format!("Write to {}", req.action.target),
         CapabilityKind::CredentialUse => format!("Use credential {}", req.action.target),
         k => format!("{} {}", k.as_str(), req.action.target),
     }
+}
+
+/// Outcome of a successful `RegisterSession`.
+#[derive(Debug)]
+pub enum Registered {
+    Registered,
+    /// The parent's `session.spawn` grant requires approval. Nothing was
+    /// registered. After the user approves, send the same registration again
+    /// with `spawn_approval` set to the approval id.
+    NeedsApproval(Box<SecurityDecision>),
+}
+
+/// The spawn action a child registration asks its parent's authority for.
+/// The digest binds the approval to this exact child: its id, harness,
+/// workspace, capabilities and remotes.
+fn spawn_request(parent: Uuid, reg: &Registration) -> ActionRequest {
+    let mut unbound = reg.clone();
+    unbound.spawn_approval = None;
+    let registration_digest = format!(
+        "sha256:{}",
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+            cerynth_security::decision::canonical_json(
+                &serde_json::to_value(&unbound).unwrap_or_default()
+            )
+        ))
+    );
+    ActionRequest::new(
+        parent,
+        CapabilityKind::SessionSpawn,
+        "child",
+        json!({
+            "child_session_id": reg.session.session_id,
+            "harness": reg.session.harness,
+            "workspace": reg.session.workspace,
+            "capabilities": reg.session.capabilities,
+            "remotes": reg.remotes,
+            "registration_digest": registration_digest,
+        }),
+    )
 }
 
 impl Guard {
@@ -201,12 +255,16 @@ impl Guard {
     }
 
     /// Register a session. Children must name a known parent, stay within its
-    /// spawn limit, and ask for a subset of its capabilities.
+    /// spawn limit, and ask for a subset of its capabilities. If the parent's
+    /// spawn grant requires approval, the first call creates a pending
+    /// approval and registers nothing; the call repeated with that approved
+    /// `spawn_approval` registers the child, once.
     ///
     /// # Errors
     /// A `Reason` code and message.
-    pub fn register(&self, reg: Registration) -> Result<(), (Reason, String)> {
+    pub fn register(&self, reg: Registration) -> Result<Registered, (Reason, String)> {
         let id = reg.session.session_id;
+        let mut spawn_pending: Option<(ActionRequest, ApprovalInfo)> = None;
         {
             let mut inner = self
                 .inner
@@ -218,22 +276,26 @@ impl Guard {
                     format!("session {id} already registered"),
                 ));
             }
+            let mut spawn_needs_approval = false;
             if let Some(parent_id) = reg.session.parent_session_id {
                 let parent = inner.sessions.get(&parent_id).ok_or((
                     Reason::SessionUnknown,
                     format!("parent {parent_id} unknown"),
                 ))?;
-                if parent
+                match parent
                     .reg
                     .session
                     .capabilities
                     .grant(CapabilityKind::SessionSpawn, "child")
-                    != Some(Mode::Allow)
                 {
-                    return Err((
-                        Reason::NoMatchingCapability,
-                        "parent may not spawn sessions".into(),
-                    ));
+                    Some(Mode::Allow) => {}
+                    Some(Mode::Approval) => spawn_needs_approval = true,
+                    _ => {
+                        return Err((
+                            Reason::NoMatchingCapability,
+                            "parent may not spawn sessions".into(),
+                        ));
+                    }
                 }
                 if parent.children.len() >= parent.reg.session.capabilities.spawn_limit() as usize {
                     return Err((
@@ -277,25 +339,103 @@ impl Guard {
             if let Err(e) = SandboxProfile::for_session(&reg.session) {
                 return Err((Reason::PolicyDeny, e));
             }
-            if let Some(parent_id) = reg.session.parent_session_id {
-                if let Some(p) = inner.sessions.get_mut(&parent_id) {
-                    p.children.insert(id);
+            if let (true, Some(parent_id)) = (spawn_needs_approval, reg.session.parent_session_id) {
+                let req = spawn_request(parent_id, &reg);
+                match reg.spawn_approval {
+                    None => {
+                        let info = ApprovalInfo {
+                            approval_id: Uuid::new_v4(),
+                            digest: req.digest(),
+                            summary: summary(&req),
+                            risk: risk_of(req.action.kind),
+                            expires_at: now_secs() + self.cfg.approval_ttl.as_secs(),
+                        };
+                        inner.approvals.insert(
+                            info.approval_id,
+                            Pending {
+                                request: req.clone(),
+                                info: info.clone(),
+                                state: PendingState::Waiting,
+                            },
+                        );
+                        spawn_pending = Some((req, info));
+                    }
+                    Some(approval_id) => {
+                        // Single use: consumed here, only after every other
+                        // check above passed.
+                        let usable = inner.approvals.get(&approval_id).is_some_and(|p| {
+                            matches!(&p.state, PendingState::Resolved(d) if d.decision == Verdict::Allow)
+                                && p.request.session_id == parent_id
+                                && p.request.action.kind == CapabilityKind::SessionSpawn
+                                && p.info.digest == req.digest()
+                                && now_secs()
+                                    <= p.info.expires_at + self.cfg.approval_ttl.as_secs()
+                        });
+                        if !usable {
+                            return Err((
+                                Reason::ApprovalMismatch,
+                                "spawn approval is unknown, not approved, used, expired or for a different child".into(),
+                            ));
+                        }
+                        inner.approvals.remove(&approval_id);
+                    }
                 }
             }
-            inner.sessions.insert(
-                id,
-                SessionEntry {
-                    reg: reg.clone(),
-                    children: HashSet::new(),
-                },
-            );
+            if spawn_pending.is_none() {
+                if let Some(parent_id) = reg.session.parent_session_id {
+                    if let Some(p) = inner.sessions.get_mut(&parent_id) {
+                        p.children.insert(id);
+                    }
+                }
+                inner.sessions.insert(
+                    id,
+                    SessionEntry {
+                        reg: reg.clone(),
+                        children: HashSet::new(),
+                    },
+                );
+            }
         }
-        let _ = self.record(
-            "guard.session.registered",
-            json!({ "session_id": id, "parent": reg.session.parent_session_id, "mode": reg.session.mode,
-                    "harness": reg.session.harness, "capabilities": reg.session.capabilities }),
-        );
-        Ok(())
+        if let Some((req, info)) = spawn_pending {
+            if self.record("guard.approval.requested", json!({ "approval_id": info.approval_id, "session_id": req.session_id,
+                "summary": info.summary, "risk": info.risk, "expires_at": info.expires_at, "digest": info.digest,
+                "child_session_id": id })).is_err()
+            {
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.approvals.remove(&info.approval_id);
+                }
+                return Err((Reason::GuardUnavailable, "audit unavailable".into()));
+            }
+            let mut d = SecurityDecision::new(
+                &req,
+                Verdict::ApprovalRequired,
+                Reason::PolicyRequiresApproval,
+                Enforcement::Enforced,
+            );
+            d.approval = Some(info);
+            return Ok(Registered::NeedsApproval(Box::new(d)));
+        }
+        // No authority without an audit record of it.
+        if self
+            .record(
+                "guard.session.registered",
+                json!({ "session_id": id, "parent": reg.session.parent_session_id, "mode": reg.session.mode,
+                        "harness": reg.session.harness, "capabilities": reg.session.capabilities,
+                        "spawn_approval": reg.spawn_approval }),
+            )
+            .is_err()
+        {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.sessions.remove(&id);
+                if let Some(parent_id) = reg.session.parent_session_id {
+                    if let Some(p) = inner.sessions.get_mut(&parent_id) {
+                        p.children.remove(&id);
+                    }
+                }
+            }
+            return Err((Reason::GuardUnavailable, "audit unavailable".into()));
+        }
+        Ok(Registered::Registered)
     }
 
     pub fn end_session(&self, id: Uuid) -> bool {
@@ -384,8 +524,10 @@ impl Guard {
             },
         };
         let argv = profile.command_line(&host, cmd);
-        let _ = self.record("guard.session.confined", json!({ "session_id": id, "mode": "managed",
-            "layers": ["namespaces", "clearenv", "netns", "landlock", "seccomp"], "egress": profile.egress }));
+        self.record("guard.session.confined", json!({ "session_id": id, "mode": "managed",
+            "layers": ["namespaces", "clearenv", "netns", "landlock", "seccomp"], "egress": profile.egress,
+            "workspace_readonly": profile.workspace_readonly }))
+            .map_err(|_| "audit unavailable: refusing to launch".to_string())?;
         Ok(argv)
     }
 
@@ -454,11 +596,23 @@ impl Guard {
             }
             Verdict::Deny => {}
         }
-        self.log_decision(&req, &d);
+        if !self.log_decision(&req, &d) && d.result.is_none() {
+            // Fail closed: an unaudited allow or pending approval becomes a
+            // deny. A brokered action that already ran can't be undone; its
+            // started record was written before the side effect.
+            if let Some(info) = d.approval.take() {
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.approvals.remove(&info.approval_id);
+                }
+            }
+            d.decision = Verdict::Deny;
+            d.reason = Reason::GuardUnavailable;
+        }
         d
     }
 
-    fn log_decision(&self, req: &ActionRequest, d: &SecurityDecision) {
+    /// Returns whether the decision was audited.
+    fn log_decision(&self, req: &ActionRequest, d: &SecurityDecision) -> bool {
         let data = json!({ "request_id": req.request_id, "session_id": req.session_id, "kind": req.action.kind,
             "target": req.action.target, "decision": d.decision, "reason": d.reason, "policy_id": d.policy_id });
         if self.record("guard.decision", data).is_err() {
@@ -466,7 +620,9 @@ impl Guard {
                 "cerynth-guardd: AUDIT WRITE FAILED for request {}",
                 req.request_id
             );
+            return false;
         }
+        true
     }
 
     async fn execute_brokered(
@@ -627,7 +783,12 @@ impl Guard {
             }
         };
         d.approval = Some(info.clone());
-        if req.action.kind != CapabilityKind::GitPush {
+        // Git push is executed by the broker and a spawn is gated by
+        // registration; anything else relies on the harness.
+        if !matches!(
+            req.action.kind,
+            CapabilityKind::GitPush | CapabilityKind::SessionSpawn
+        ) {
             d.enforcement = Enforcement::Advisory;
         }
         if let Ok(mut inner) = self.inner.lock() {
@@ -750,11 +911,32 @@ mod security_regressions {
                 harness: None,
             },
             remotes: BTreeMap::new(),
+            spawn_approval: None,
         }
     }
 
-    #[test]
-    fn delegation_requiring_approval_is_not_silently_allowed() {
+    fn needs_approval(r: Result<Registered, (Reason, String)>) -> ApprovalInfo {
+        match r {
+            Ok(Registered::NeedsApproval(d)) => {
+                assert_eq!(d.decision, Verdict::ApprovalRequired);
+                d.approval.unwrap()
+            }
+            other => panic!("expected an approval request, got {other:?}"),
+        }
+    }
+
+    fn answer(info: &ApprovalInfo, response: ApprovalAnswer) -> ApprovalResponse {
+        ApprovalResponse {
+            schema: cerynth_security::decision::SCHEMA.into(),
+            approval_id: info.approval_id,
+            digest: info.digest.clone(),
+            response,
+            responder: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn delegation_requiring_approval_is_not_silently_allowed() {
         let (dir, guard) = setup();
         let parent = Uuid::new_v4();
         let cap = Capability {
@@ -764,16 +946,121 @@ mod security_regressions {
         guard
             .register(registration(dir.path(), parent, None, vec![cap]))
             .unwrap();
+        let child = Uuid::new_v4();
+        let mut reg = registration(dir.path(), child, Some(parent), vec![]);
+        // First attempt: nothing registered, an approval is pending.
+        let info = needs_approval(guard.register(reg.clone()));
+        assert!(!guard.has_session(child));
+        assert_eq!(guard.pending().len(), 1);
+        // Retrying with an unresolved approval is refused.
+        reg.spawn_approval = Some(info.approval_id);
+        assert!(guard.register(reg.clone()).is_err());
+        guard
+            .approve(answer(&info, ApprovalAnswer::Approve))
+            .await
+            .unwrap();
+        // The approval can't be redeemed for a different child.
+        let mut other = registration(dir.path(), Uuid::new_v4(), Some(parent), vec![]);
+        other.spawn_approval = Some(info.approval_id);
+        assert!(guard.register(other).is_err());
+        // ...nor for wider capabilities than were approved.
+        let mut wider = reg.clone();
+        wider.session.harness = Some("different".into());
+        assert!(guard.register(wider).is_err());
+        // The approved child registers, exactly once.
+        assert!(matches!(
+            guard.register(reg.clone()),
+            Ok(Registered::Registered)
+        ));
+        assert!(guard.has_session(child));
+        assert!(guard.end_session(child));
+        assert!(guard.register(reg).is_err());
+    }
+
+    #[tokio::test]
+    async fn denied_spawn_approval_registers_nothing() {
+        let (dir, guard) = setup();
+        let parent = Uuid::new_v4();
+        let cap = Capability {
+            limit: Some(1),
+            ..Capability::new(CapabilityKind::SessionSpawn, "child", Mode::Approval)
+        };
+        guard
+            .register(registration(dir.path(), parent, None, vec![cap]))
+            .unwrap();
+        let mut reg = registration(dir.path(), Uuid::new_v4(), Some(parent), vec![]);
+        let info = needs_approval(guard.register(reg.clone()));
+        guard
+            .approve(answer(&info, ApprovalAnswer::Deny))
+            .await
+            .unwrap();
+        reg.spawn_approval = Some(info.approval_id);
+        assert!(guard.register(reg).is_err());
+    }
+
+    #[test]
+    fn spawn_approval_still_enforces_subset_rule() {
+        let (dir, guard) = setup();
+        let parent = Uuid::new_v4();
+        let cap = Capability {
+            limit: Some(1),
+            ..Capability::new(CapabilityKind::SessionSpawn, "child", Mode::Approval)
+        };
+        guard
+            .register(registration(dir.path(), parent, None, vec![cap]))
+            .unwrap();
+        // A child asking for more than its parent never even reaches approval.
+        let wider = registration(
+            dir.path(),
+            Uuid::new_v4(),
+            Some(parent),
+            vec![Capability::new(
+                CapabilityKind::GitPush,
+                "origin:*",
+                Mode::Allow,
+            )],
+        );
+        assert!(guard.register(wider).is_err());
+        assert_eq!(guard.pending().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn unaudited_decisions_fail_closed() {
+        let (dir, guard) = setup();
+        let id = Uuid::new_v4();
+        guard
+            .register(registration(
+                dir.path(),
+                id,
+                None,
+                vec![Capability::new(
+                    CapabilityKind::ToolExec,
+                    "pytest",
+                    Mode::Allow,
+                )],
+            ))
+            .unwrap();
+        let req = ActionRequest::new(id, CapabilityKind::ToolExec, "pytest", json!({}));
+        assert_eq!(guard.decide(req.clone()).await.decision, Verdict::Allow);
+        // Break auditing: swap in a log whose directory is read-only, so the
+        // checkpoint after each record can't be written.
+        let broken = dir.path().join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        *guard.audit.lock().unwrap() = AuditLog::open(broken.join("audit.jsonl")).unwrap();
+        let mut perms = std::fs::metadata(&broken).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o500);
+        std::fs::set_permissions(&broken, perms.clone()).unwrap();
+        let d = guard.decide(req).await;
+        assert_eq!(d.decision, Verdict::Deny);
+        assert_eq!(d.reason, Reason::GuardUnavailable);
         assert!(
             guard
-                .register(registration(
-                    dir.path(),
-                    Uuid::new_v4(),
-                    Some(parent),
-                    vec![]
-                ))
+                .register(registration(dir.path(), Uuid::new_v4(), None, vec![]))
                 .is_err()
         );
+        assert!(guard.launch_argv(id, &["true".into()]).is_err());
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        std::fs::set_permissions(&broken, perms).unwrap();
     }
 
     #[test]

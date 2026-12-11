@@ -19,6 +19,11 @@ pub struct Registration {
     /// runtime/user, never read from the agent's repository config.
     #[serde(default)]
     pub remotes: BTreeMap<String, String>,
+    /// For a child whose parent's `session.spawn` grant requires approval:
+    /// the approved approval id from the first `RegisterSession` attempt.
+    /// Optional and additive; absent means "no approval presented".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_approval: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

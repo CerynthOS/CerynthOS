@@ -45,3 +45,12 @@ This validates a real daemon and sandbox. A real harness, resource scope and
 Qt desktop integration require their respective implementations; none are
 substituted by this contract test. Network access remains disabled until the
 egress gateway is implemented and tested.
+
+Spawn approval: when a parent's `session.spawn` grant is `approval`, a child
+RegisterSession returns a `decision` (approval_required) instead of `ok` and
+registers nothing. Show it in the desktop like any pending approval; after it
+is approved, repeat the identical registration with `spawn_approval` set to
+the approval id. See the contract's "Spawn approval" section.
+
+Read-only workspaces: grant `fs.write` on `workspace` with mode `deny` for
+review or research sessions; the sandbox then mounts the workspace read-only.

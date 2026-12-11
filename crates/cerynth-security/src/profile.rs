@@ -71,6 +71,17 @@ pub struct SandboxProfile {
     pub gpu_devices: Vec<PathBuf>,
     pub egress: bool,
     pub env: Vec<(String, String)>,
+    /// The workspace is mounted read-only (`fs.write workspace deny`). Both
+    /// the bind mount and Landlock enforce it, so it is a real boundary.
+    pub workspace_readonly: bool,
+}
+
+/// `fs.write` on the workspace with mode `deny`: the one filesystem
+/// restriction a mount can enforce for the sandbox lifetime.
+fn is_readonly_workspace(c: &crate::capability::Capability) -> bool {
+    c.kind == CapabilityKind::FsWrite
+        && c.target == "workspace"
+        && c.mode == crate::capability::Mode::Deny
 }
 
 impl SandboxProfile {
@@ -95,12 +106,24 @@ impl SandboxProfile {
         // Mounts and device nodes are installed for the lifetime of the
         // sandbox. They cannot enforce per-action approvals or exceptions to
         // a broader mount. Reject those profiles instead of silently turning
-        // an approval or deny into access.
+        // an approval or deny into access. Denying workspace writes is the
+        // exception: a read-only bind mount enforces it exactly.
+        let workspace_readonly = caps.0.iter().any(is_readonly_workspace);
+        if workspace_readonly
+            && caps.0.iter().any(|c| {
+                c.kind == CapabilityKind::FsWrite
+                    && c.target == "workspace"
+                    && c.mode != crate::capability::Mode::Deny
+            })
+        {
+            return Err("workspace write is both denied and granted".into());
+        }
         if caps.0.iter().any(|c| {
             matches!(
                 c.kind,
                 CapabilityKind::FsRead | CapabilityKind::FsWrite | CapabilityKind::GpuUse
             ) && c.mode != crate::capability::Mode::Allow
+                && !is_readonly_workspace(c)
         }) {
             return Err("filesystem and GPU mount restrictions requiring deny or approval are not supported by this sandbox profile".into());
         }
@@ -155,6 +178,7 @@ impl SandboxProfile {
             gpu_devices,
             egress,
             env,
+            workspace_readonly,
         })
     }
 
@@ -168,19 +192,25 @@ impl SandboxProfile {
             .collect();
         v.extend(self.extra_ro.iter().cloned());
         v.push(PathBuf::from(AGENT_RUN_DIR));
+        if self.workspace_readonly {
+            v.push(PathBuf::from("/workspace"));
+        }
         v
     }
 
     /// Paths Landlock should allow read-write inside the sandbox.
     #[must_use]
     pub fn landlock_rw(&self) -> Vec<PathBuf> {
-        let mut v = vec![
-            PathBuf::from("/workspace"),
+        let mut v = Vec::new();
+        if !self.workspace_readonly {
+            v.push(PathBuf::from("/workspace"));
+        }
+        v.extend([
             PathBuf::from("/tmp"),
             PathBuf::from("/home/agent"),
             PathBuf::from("/dev"),
             PathBuf::from("/proc"),
-        ];
+        ]);
         v.extend(self.extra_rw.iter().cloned());
         v
     }
@@ -249,7 +279,12 @@ impl SandboxProfile {
             ]);
         }
         a.extend([
-            "--bind".into(),
+            if self.workspace_readonly {
+                "--ro-bind"
+            } else {
+                "--bind"
+            }
+            .into(),
             self.workspace.display().to_string(),
             "/workspace".into(),
             "--chdir".into(),
@@ -403,5 +438,44 @@ mod tests {
             Mode::Allow,
         )]));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn denied_workspace_write_is_a_readonly_mount_and_landlock_rule() {
+        let p = SandboxProfile::for_session(&session(vec![Capability::new(
+            CapabilityKind::FsWrite,
+            "workspace",
+            Mode::Deny,
+        )]))
+        .unwrap();
+        assert!(p.workspace_readonly);
+        assert!(p.landlock_ro().contains(&PathBuf::from("/workspace")));
+        assert!(!p.landlock_rw().contains(&PathBuf::from("/workspace")));
+        let argv = p.command_line(
+            &HostPaths {
+                guard_exec: "/x/guard-exec".into(),
+                ..Default::default()
+            },
+            &["true".into()],
+        );
+        let i = argv.iter().position(|a| a == "/workspace").unwrap();
+        assert_eq!(argv[i - 2], "--ro-bind");
+        // Contradictory grants are rejected, never resolved to access.
+        assert!(
+            SandboxProfile::for_session(&session(vec![
+                Capability::new(CapabilityKind::FsWrite, "workspace", Mode::Deny),
+                Capability::new(CapabilityKind::FsWrite, "workspace", Mode::Allow),
+            ]))
+            .is_err()
+        );
+        // Approval on the workspace still cannot be enforced by a mount.
+        assert!(
+            SandboxProfile::for_session(&session(vec![Capability::new(
+                CapabilityKind::FsWrite,
+                "workspace",
+                Mode::Approval,
+            )]))
+            .is_err()
+        );
     }
 }

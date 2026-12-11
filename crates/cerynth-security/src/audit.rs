@@ -4,8 +4,16 @@
 //! SHA-256(prev || canonical JSON of the record without `hash`). Editing,
 //! deleting an interior record or reordering records breaks later hashes, which
 //! [`verify`] detects. The log lives outside every sandbox, written only by
-//! guardd. A valid suffix can be removed without detection unless the last hash is
-//! anchored outside the log.
+//! guardd.
+//!
+//! Truncation: after every append the writer atomically replaces a separate
+//! checkpoint file (`<log>.head`) with the record count and last hash.
+//! [`verify`] rejects a log that is shorter than its checkpoint or whose
+//! record at the checkpoint position has a different hash. This detects a
+//! removed valid suffix (and a deleted log) as long as the checkpoint itself
+//! survives; an attacker able to rewrite both files can still truncate. For
+//! that, copy `<log>.head` somewhere the attacker can't write (e.g. a remote
+//! log sink) and compare it with [`read_checkpoint`].
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -60,11 +68,10 @@ impl AuditLog {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // The file was just created if missing, so a NotFound here can't
+        // happen; an empty log with a non-empty checkpoint fails `verify`.
         let (next_seq, last_hash) = match verify(&path) {
             Ok(v) => (v.records, v.last_hash),
-            Err(VerifyError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                (0, GENESIS.to_string())
-            }
             Err(e) => anyhow::bail!("audit log {} does not verify: {e}", path.display()),
         };
         Ok(Self {
@@ -96,6 +103,13 @@ impl AuditLog {
         self.file.sync_data()?;
         self.next_seq += 1;
         self.last_hash.clone_from(&rec.hash);
+        write_checkpoint(
+            &self.path,
+            &Checkpoint {
+                records: self.next_seq,
+                last_hash: self.last_hash.clone(),
+            },
+        )?;
         Ok(rec)
     }
 
@@ -127,14 +141,75 @@ pub enum VerifyError {
     HashMismatch { seq: u64 },
     #[error("record {found}: out of sequence (expected {expected})")]
     Sequence { expected: u64, found: u64 },
+    #[error("log has {found} records but its checkpoint records {expected}: the log was truncated")]
+    Truncated { expected: u64, found: u64 },
+    #[error("record {seq}: hash differs from the checkpoint (log was rewritten)")]
+    CheckpointMismatch { seq: u64 },
+    #[error("checkpoint is unreadable: {0}")]
+    BadCheckpoint(String),
 }
 
-/// Verify a whole log file.
+/// The last record count and hash, stored beside the log as `<log>.head`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub records: u64,
+    pub last_hash: String,
+}
+
+#[must_use]
+pub fn checkpoint_path(log: &Path) -> PathBuf {
+    let mut name = log.file_name().unwrap_or_default().to_os_string();
+    name.push(".head");
+    log.with_file_name(name)
+}
+
+/// Read a log's checkpoint, `None` if it has none (a log from before
+/// checkpoints existed).
+///
+/// # Errors
+/// The checkpoint exists but can't be read or parsed.
+pub fn read_checkpoint(log: &Path) -> Result<Option<Checkpoint>, VerifyError> {
+    match std::fs::read(checkpoint_path(log)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| VerifyError::BadCheckpoint(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(VerifyError::Io(e)),
+    }
+}
+
+fn write_checkpoint(log: &Path, cp: &Checkpoint) -> std::io::Result<()> {
+    let path = checkpoint_path(log);
+    let tmp = path.with_extension("head.tmp");
+    let mut f = File::create(&tmp)?;
+    f.write_all(&serde_json::to_vec(cp)?)?;
+    f.sync_data()?;
+    drop(f);
+    std::fs::rename(&tmp, &path)
+}
+
+/// Verify a whole log file, and its checkpoint if it has one.
 ///
 /// # Errors
 /// The first problem found.
 pub fn verify(path: impl AsRef<Path>) -> Result<Verified, VerifyError> {
-    let reader = BufReader::new(File::open(path)?);
+    let path = path.as_ref();
+    let checkpoint = read_checkpoint(path)?;
+    let file = match File::open(path) {
+        Ok(f) => f,
+        // A deleted log whose checkpoint survives is a truncation to zero.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match checkpoint {
+                Some(cp) if cp.records > 0 => Err(VerifyError::Truncated {
+                    expected: cp.records,
+                    found: 0,
+                }),
+                _ => Err(VerifyError::Io(e)),
+            };
+        }
+        Err(e) => return Err(VerifyError::Io(e)),
+    };
+    let reader = BufReader::new(file);
     let mut prev = GENESIS.to_string();
     let mut n = 0u64;
     for (i, line) in reader.lines().enumerate() {
@@ -164,6 +239,21 @@ pub fn verify(path: impl AsRef<Path>) -> Result<Verified, VerifyError> {
         }
         prev = rec.hash;
         n += 1;
+        if let Some(cp) = &checkpoint {
+            if n == cp.records && prev != cp.last_hash {
+                return Err(VerifyError::CheckpointMismatch { seq: n - 1 });
+            }
+        }
+    }
+    if let Some(cp) = checkpoint {
+        // A log longer than its checkpoint is fine: a crash can land between
+        // the record's fsync and the checkpoint rename.
+        if n < cp.records || (cp.records == 0 && cp.last_hash != GENESIS) {
+            return Err(VerifyError::Truncated {
+                expected: cp.records,
+                found: n,
+            });
+        }
     }
     Ok(Verified {
         records: n,
@@ -246,6 +336,65 @@ mod tests {
         // Reorder.
         std::fs::write(&p, format!("{}\n{}\n{}\n", lines[1], lines[0], lines[2])).unwrap();
         assert!(verify(&p).is_err());
+        let _ = std::fs::remove_file(checkpoint_path(&p));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn truncation_is_detected_by_the_checkpoint() {
+        let p = tmp("truncate");
+        let mut log = AuditLog::open(&p).unwrap();
+        for i in 0..3 {
+            log.append("guard.decision", serde_json::json!({ "i": i }))
+                .unwrap();
+        }
+        drop(log);
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(read_checkpoint(&p).unwrap().unwrap().records, 3);
+
+        // Remove a valid suffix: the chain alone still verifies.
+        std::fs::write(&p, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+        assert!(matches!(
+            verify(&p),
+            Err(VerifyError::Truncated {
+                expected: 3,
+                found: 2
+            })
+        ));
+        // A truncated log refuses further appends.
+        assert!(AuditLog::open(&p).is_err());
+
+        // Deleting the whole log is detected too.
+        std::fs::remove_file(&p).unwrap();
+        assert!(matches!(verify(&p), Err(VerifyError::Truncated { .. })));
+
+        // A log longer than its checkpoint (crash before the rename) is valid.
+        std::fs::write(&p, &text).unwrap();
+        write_checkpoint(
+            &p,
+            &Checkpoint {
+                records: 2,
+                last_hash: serde_json::from_str::<AuditRecord>(lines[1]).unwrap().hash,
+            },
+        )
+        .unwrap();
+        assert_eq!(verify(&p).unwrap().records, 3);
+
+        // A rewritten log that matches the length but not the hash fails.
+        write_checkpoint(
+            &p,
+            &Checkpoint {
+                records: 2,
+                last_hash: GENESIS.into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            verify(&p),
+            Err(VerifyError::CheckpointMismatch { seq: 1 })
+        ));
+        let _ = std::fs::remove_file(checkpoint_path(&p));
         let _ = std::fs::remove_file(p);
     }
 }

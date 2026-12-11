@@ -270,6 +270,7 @@ mod tests {
                     harness: None,
                 },
                 remotes: Default::default(),
+                spawn_approval: None,
             })
             .unwrap();
         let gateway = Gateway {
