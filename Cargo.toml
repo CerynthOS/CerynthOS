@@ -6,6 +6,7 @@ members = [
     "crates/cerynth-config",
     "crates/cerynth-ipc",
     "crates/cerynth-policy",
+    "crates/cerynth-security",
     "crates/cerynth-telemetry",
     "crates/cerynth-agent-api",
     "crates/cerynth-model-api",
@@ -17,6 +18,7 @@ members = [
     "crates/cerynth-agent-protocols",
     "services/cerynth-inferenced",
     "services/cerynthd",
+    "services/cerynth-guardd",
     "schedulers/cerynth-scx",
 ]
 
