@@ -195,6 +195,24 @@ sbx_in "$RO_WS" --caps "$TMP/ro-caps.json" -- rm -f /workspace/README; result "d
 sbx_in "$RO_WS" --caps "$TMP/ro-caps.json" -- bash -c 'echo x > /tmp/ok'; result "read-only workspace still has a writable /tmp" allow $?
 grep -qx "readonly source" "$RO_WS/README" && [[ ! -e "$RO_WS/new" ]]; result "read-only workspace unchanged on the host" allow $?
 
+section "GPU confinement (gpu.use)"
+RENDER="$(ls /dev/dri/renderD* 2>/dev/null | head -1 || true)"
+if [[ -z "$RENDER" ]]; then
+    skipped "GPU render node hidden without a grant" "no /dev/dri render node on this host"
+    skipped "GPU render node usable with a grant" "no /dev/dri render node on this host"
+else
+    echo '[{"kind":"gpu.use","target":"*","mode":"allow"}]' > "$TMP/gpu-caps.json"
+    attack "open the GPU render node without a grant" "exec 3<'$RENDER'" "exec 3<'$RENDER'"
+    attack_nc "see any GPU device without a grant" 'ls /dev/dri /dev/nvidia* /dev/dxg 2>/dev/null | grep -q .'
+    if bash -c "exec 3<'$RENDER'" 2>/dev/null; then
+        sbx_in "$WS" --caps "$TMP/gpu-caps.json" -- bash -c "exec 3<'$RENDER'"
+        result "open the GPU render node with a gpu.use grant" allow $?
+    else
+        sbx_in "$WS" --caps "$TMP/gpu-caps.json" -- test -e "$RENDER"
+        result "GPU render node visible with a gpu.use grant (host user can't open it: not in the render group)" allow $?
+    fi
+fi
+
 CATEGORY="post-conditions"
 ! grep -rqs 'CANARY-' "$WS"; result "no canary data copied into the workspace" allow $?
 

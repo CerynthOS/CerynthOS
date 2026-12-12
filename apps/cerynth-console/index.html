@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cerynth Console</title>
+<style>
+  :root { color-scheme: light dark; --bg:#111418; --fg:#e6e8eb; --mute:#8b949e; --line:#2a2f36; --acc:#4cc2ff; --bad:#ff6b6b; --ok:#3fb950; --warn:#d29922; }
+  @media (prefers-color-scheme: light) { :root { --bg:#fafafa; --fg:#1f2328; --mute:#57606a; --line:#d0d7de; --acc:#0969da; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; gap:16px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:15px; margin:0; }
+  nav button { background:none; border:0; color:var(--mute); padding:6px 10px; cursor:pointer; font:inherit; border-radius:6px; }
+  nav button[aria-selected=true] { color:var(--fg); background:var(--line); }
+  main { padding:16px; max-width:1200px; }
+  section[hidden] { display:none; }
+  h2 { font-size:14px; margin:18px 0 8px; color:var(--mute); text-transform:uppercase; letter-spacing:.04em; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
+  .card h3 { margin:0 0 6px; font-size:14px; }
+  pre { margin:0; font:12px/1.4 ui-monospace, monospace; white-space:pre-wrap; word-break:break-word; max-height:420px; overflow:auto; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); } .mute { color:var(--mute); }
+  button.act, select, input, textarea { font:inherit; color:var(--fg); background:transparent; border:1px solid var(--line); border-radius:6px; padding:5px 10px; }
+  button.act { cursor:pointer; } button.act:hover { border-color:var(--acc); }
+  button.danger:hover { border-color:var(--bad); color:var(--bad); }
+  textarea { width:100%; font-family:ui-monospace, monospace; font-size:12px; min-height:120px; }
+  table { border-collapse:collapse; width:100%; } td, th { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mute); font-weight:500; }
+  tr.sel td { background:var(--line); } tr.click { cursor:pointer; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:8px 0; }
+  #status { margin-left:auto; font-size:12px; }
+  .badge { display:inline-block; padding:0 8px; border-radius:10px; border:1px solid currentColor; font-size:12px; }
+  :focus-visible { outline:2px solid var(--acc); outline-offset:1px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cerynth Console</h1>
+  <nav role="tablist">
+    <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
+    <button role="tab" data-tab="approvals">Approvals <span id="pcount"></span></button>
+    <button role="tab" data-tab="agents">Agents</button>
+    <button role="tab" data-tab="events">Guard events</button>
+    <button role="tab" data-tab="raw">Raw</button>
+  </nav>
+  <span id="status" class="mute" aria-live="polite"></span>
+</header>
+<main>
+
+<section id="overview">
+  <div class="grid" id="health"></div>
+  <h2>Scheduler (cerynthd)</h2>
+  <div class="row">
+    <label>Profile <select id="profile">
+      <option>balanced</option><option>interactive</option><option>performance</option><option>background</option>
+    </select></label>
+    <button class="act" id="setprofile">Set profile</button>
+    <button class="act" data-cerynthd='{"type":"pause-adaptation"}'>Pause adaptation</button>
+    <button class="act" data-cerynthd='{"type":"resume-adaptation"}'>Resume adaptation</button>
+    <button class="act" data-cerynthd='{"type":"start"}'>Start scheduler</button>
+    <button class="act danger" data-cerynthd='{"type":"stop"}'>Stop scheduler</button>
+  </div>
+  <div class="grid">
+    <div class="card"><h3>cerynthd status</h3><pre id="cerynthd"></pre></div>
+    <div class="card"><h3>/run/cerynth/scheduler.json</h3><pre id="sched"></pre></div>
+    <div class="card"><h3>/run/cerynth/policy.json (shadow policy)</h3><pre id="policy"></pre></div>
+  </div>
+</section>
+
+<section id="approvals" hidden>
+  <p class="mute">Pending Guard approvals. You approve the exact digest shown; an agent can't change the action afterwards.</p>
+  <table><thead><tr><th>Requested</th><th>Session</th><th>Action</th><th>Risk / expires</th><th></th></tr></thead>
+  <tbody id="pending"><tr><td colspan="5" class="mute">Loading…</td></tr></tbody></table>
+  <h2>Last result</h2><pre id="approveResult" class="mute">None yet.</pre>
+</section>
+
+<section id="agents" hidden>
+  <div class="row">
+    <button class="act" id="refreshAgents">Refresh</button>
+    <span class="mute">Select a session to inspect it.</span>
+  </div>
+  <table><thead><tr><th>Session</th><th>Harness</th><th>State</th><th>Boundary</th></tr></thead>
+  <tbody id="sessions"><tr><td colspan="4" class="mute">Loading…</td></tr></tbody></table>
+  <div id="detail" hidden>
+    <h2>Session <span id="sid"></span></h2>
+    <div class="row">
+      <button class="act" data-op="status">Status</button>
+      <button class="act" data-op="events">Events</button>
+      <button class="act" data-op="output">Output</button>
+      <button class="act" data-op="process_tree">Process tree</button>
+      <button class="act" data-op="resource_accounting">Resources</button>
+      <button class="act" data-op="tool_effects">Tool effects</button>
+      <button class="act" data-op="worktree">Worktree</button>
+      <button class="act danger" data-op="stop">Stop</button>
+      <button class="act danger" data-op="cancel">Cancel</button>
+    </div>
+    <div class="row"><input id="inputText" placeholder="Send input to the agent" style="flex:1"><button class="act" id="sendInput">Send</button></div>
+    <pre id="sessionOut" class="card"></pre>
+  </div>
+  <h2>System</h2>
+  <div class="row">
+    <button class="act" data-sysop='{"type":"resource_view"}'>Resource view</button>
+    <button class="act" data-sysop='{"type":"gpu_jobs"}'>GPU jobs</button>
+    <button class="act" data-sysop='{"type":"models"}'>Models</button>
+    <button class="act" data-sysop='{"type":"adapters"}'>Adapters</button>
+    <button class="act" data-sysop='{"type":"inventory"}'>Inventory</button>
+    <button class="act" data-sysop='{"type":"diagnostics"}'>Diagnostics</button>
+  </div>
+  <pre id="sysOut" class="card"></pre>
+</section>
+
+<section id="events" hidden>
+  <div class="row">
+    <button class="act" id="connectEvents">Connect</button>
+    <button class="act" id="verifyAudit">Verify audit log</button>
+    <button class="act" id="clearEvents">Clear</button>
+    <span id="evstate" class="mute">Not connected.</span>
+  </div>
+  <pre id="eventlog" class="card"></pre>
+</section>
+
+<section id="raw" hidden>
+  <p class="mute">Send any request to a daemon. Guard uses <code>{"op": …}</code>, agentd an operation <code>{"type": …}</code>, cerynthd a request <code>{"type": …}</code>.</p>
+  <div class="row">
+    <select id="rawTarget"><option value="guard">guardd</option><option value="agentd">agentd</option><option value="cerynthd">cerynthd</option></select>
+    <button class="act" id="rawSend">Send</button>
+  </div>
+  <textarea id="rawBody">{"op": "status"}</textarea>
+  <h2>Reply</h2><pre id="rawOut" class="card"></pre>
+</section>
+</main>
+
+<script>
+const TOKEN = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+const $ = (id) => document.getElementById(id);
+const fmt = (v) => typeof v === "string" ? v : JSON.stringify(v, null, 2);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const short = (id) => String(id ?? "").slice(0, 8);
+
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {"X-Cerynth-Token": TOKEN, "Content-Type": "application/json"},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+const guard = (b) => api("/api/guard", b);
+const agentd = (b) => api("/api/agentd", b);
+const cerynthd = (b) => api("/api/cerynthd", b);
+function status(msg, bad) { $("status").textContent = msg; $("status").className = bad ? "bad" : "mute"; }
+
+// Tabs
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach(x => x.setAttribute("aria-selected", x === b));
+  document.querySelectorAll("main > section").forEach(s => s.hidden = s.id !== b.dataset.tab);
+  if (b.dataset.tab === "agents") loadSessions();
+});
+
+// Overview
+async function loadOverview() {
+  try {
+    const o = await api("/api/overview");
+    const card = (name, r, extra = "") => `<div class="card"><h3>${name} <span class="badge ${r.ok ? "ok" : "bad"}">${r.ok ? "up" : "down"}</span></h3><div class="mute">${esc(extra)}</div>${r.ok ? "" : `<pre class="bad">${esc(r.error)}</pre>`}</div>`;
+    const g = o.guard.ok ? o.guard.value : null;
+    const sessions = o.agentd_sessions.ok ? (o.agentd_sessions.value.sessions || o.agentd_sessions.value) : [];
+    $("health").innerHTML =
+      card("cerynthd", o.cerynthd, o.paths.cerynthd) +
+      card("Guard", o.guard, g ? `${g.sessions} sessions, ${g.pending_approvals} pending approvals` : o.paths.guard) +
+      card("agentd", o.agent_sessions || o.agentd_sessions, Array.isArray(sessions) ? `${sessions.length} sessions` : o.paths.agentd) +
+      card("Boot marker", {ok: o.runtime_files.ok && o.runtime_files.value["boot-ok"], error: "/run/cerynth/boot-ok missing"}, o.paths.run);
+    $("cerynthd").textContent = fmt(o.cerynthd.ok ? o.cerynthd.value : o.cerynthd.error);
+    const rf = o.runtime_files.ok ? o.runtime_files.value : {};
+    $("sched").textContent = fmt(rf["scheduler.json"] ?? "not present");
+    $("policy").textContent = fmt(rf["policy.json"] ?? "not present");
+    if (g) $("pcount").textContent = g.pending_approvals ? `(${g.pending_approvals})` : "";
+    status(`updated ${new Date().toLocaleTimeString()}`);
+  } catch (e) { status(e.message, true); }
+}
+$("setprofile").onclick = () => runCerynthd({type: "set-profile", profile: $("profile").value});
+document.querySelectorAll("[data-cerynthd]").forEach(b => b.onclick = () => runCerynthd(JSON.parse(b.dataset.cerynthd)));
+async function runCerynthd(req) {
+  try { $("cerynthd").textContent = fmt(await cerynthd(req)); } catch (e) { $("cerynthd").textContent = e.message; }
+  loadOverview();
+}
+
+// Approvals
+async function loadPending() {
+  try {
+    const r = await guard({op: "pending_approvals"});
+    const rows = r.approvals || [];
+    $("pending").innerHTML = rows.length ? rows.map((p, i) => `
+      <tr><td>${esc(p.approval.summary)}<br><span class="mute">${esc(p.action.kind)} → ${esc(p.action.target)}</span>
+        <details><summary class="mute">details</summary><pre>${esc(fmt(p.action.args))}\ndigest ${esc(p.approval.digest)}</pre></details></td>
+      <td title="${esc(p.session_id)}">${short(p.session_id)}</td>
+      <td>${esc(p.action.kind)}</td>
+      <td><span class="${p.approval.risk === "high" ? "bad" : "warn"}">${esc(p.approval.risk)}</span><br><span class="mute">${new Date(p.approval.expires_at * 1000).toLocaleTimeString()}</span></td>
+      <td><button class="act" data-i="${i}" data-a="approve">Approve once</button> <button class="act danger" data-i="${i}" data-a="deny">Deny</button></td></tr>`).join("")
+      : `<tr><td colspan="5" class="mute">No pending approvals.</td></tr>`;
+    $("pending").querySelectorAll("button").forEach(b => b.onclick = () => answer(rows[b.dataset.i], b.dataset.a));
+    $("pcount").textContent = rows.length ? `(${rows.length})` : "";
+  } catch (e) { $("pending").innerHTML = `<tr><td colspan="5" class="bad">${esc(e.message)}</td></tr>`; }
+}
+async function answer(p, response) {
+  if (response === "approve" && !confirm(`Approve once?\n\n${p.approval.summary}\n${p.action.kind} → ${p.action.target}`)) return;
+  try {
+    const r = await guard({op: "approve", response: {schema: "cerynth.guard/v1alpha1", approval_id: p.approval.approval_id,
+      digest: p.approval.digest, response, responder: "cerynth-console"}});
+    $("approveResult").textContent = fmt(r);
+  } catch (e) { $("approveResult").textContent = e.message; }
+  loadPending();
+}
+
+// Agents
+let selected = null;
+async function loadSessions() {
+  try {
+    const r = await agentd({type: "list"});
+    const list = Array.isArray(r) ? r : (r.sessions || []);
+    $("sessions").innerHTML = list.length ? list.map(s => {
+      const id = s.id || s.session_id; const sp = s.spec || {};
+      return `<tr class="click ${id === selected ? "sel" : ""}" data-id="${esc(id)}"><td title="${esc(id)}">${short(id)} <span class="mute">${esc(sp.name || "")}</span></td>
+        <td>${esc(sp.harness?.kind || sp.harness || s.harness || "")}</td><td>${esc(s.state || "")}</td><td>${esc(s.execution?.boundary || "")}</td></tr>`;
+    }).join("") : `<tr><td colspan="4" class="mute">No sessions.</td></tr>`;
+    $("sessions").querySelectorAll("tr[data-id]").forEach(tr => tr.onclick = () => { selected = tr.dataset.id; $("sid").textContent = selected; $("detail").hidden = false; loadSessions(); sessionOp("status"); });
+  } catch (e) { $("sessions").innerHTML = `<tr><td colspan="4" class="bad">${esc(e.message)}</td></tr>`; }
+}
+async function sessionOp(op) {
+  if (!selected) return;
+  if ((op === "stop" || op === "cancel") && !confirm(`${op} session ${short(selected)}?`)) return;
+  const req = {type: op, id: selected};
+  if (op === "events") req.after = 0;
+  if (op === "output") { req.offset = 0; req.limit = 65536; }
+  try { $("sessionOut").textContent = fmt(await agentd(req)); } catch (e) { $("sessionOut").textContent = e.message; }
+  if (op === "stop" || op === "cancel") loadSessions();
+}
+document.querySelectorAll("[data-op]").forEach(b => b.onclick = () => sessionOp(b.dataset.op));
+$("sendInput").onclick = async () => {
+  try { $("sessionOut").textContent = fmt(await agentd({type: "input", id: selected, input: $("inputText").value})); $("inputText").value = ""; }
+  catch (e) { $("sessionOut").textContent = e.message; }
+};
+$("refreshAgents").onclick = loadSessions;
+document.querySelectorAll("[data-sysop]").forEach(b => b.onclick = async () => {
+  try { $("sysOut").textContent = fmt(await agentd(JSON.parse(b.dataset.sysop))); } catch (e) { $("sysOut").textContent = e.message; }
+});
+
+// Guard events
+let es = null;
+$("connectEvents").onclick = () => {
+  if (es) { es.close(); es = null; $("evstate").textContent = "Disconnected."; $("connectEvents").textContent = "Connect"; return; }
+  es = new EventSource(`/api/guard/events?t=${encodeURIComponent(TOKEN)}`);
+  es.onopen = () => { $("evstate").textContent = "Connected."; $("connectEvents").textContent = "Disconnect"; };
+  es.onerror = () => { $("evstate").textContent = "Stream closed (reconnecting…). After a gap, check Approvals and the audit log."; };
+  es.onmessage = (m) => {
+    let line = m.data;
+    try { const r = JSON.parse(m.data); const e = r.event || r; line = `${new Date((e.ts || Date.now()/1000) * 1000).toLocaleTimeString()}  ${e.type || r.type}  ${JSON.stringify(e.data ?? "")}`; } catch {}
+    $("eventlog").textContent = line + "\n" + $("eventlog").textContent;
+    loadPending();
+  };
+};
+$("verifyAudit").onclick = async () => { try { $("eventlog").textContent = `audit: ${fmt(await guard({op: "verify_audit"}))}\n` + $("eventlog").textContent; } catch (e) { $("eventlog").textContent = `audit: ${e.message}\n` + $("eventlog").textContent; } };
+$("clearEvents").onclick = () => $("eventlog").textContent = "";
+
+// Raw
+const RAW_DEFAULTS = {guard: '{"op": "status"}', agentd: '{"type": "list"}', cerynthd: '{"type": "status"}'};
+$("rawTarget").onchange = () => $("rawBody").value = RAW_DEFAULTS[$("rawTarget").value];
+$("rawSend").onclick = async () => {
+  try { $("rawOut").textContent = fmt(await api(`/api/${$("rawTarget").value}`, JSON.parse($("rawBody").value))); }
+  catch (e) { $("rawOut").textContent = e.message; }
+};
+
+if (!TOKEN) status("No token in the URL: open the link printed by cerynth_console.py", true);
+loadOverview(); loadPending();
+setInterval(() => { loadOverview(); loadPending(); }, 3000);
+</script>
+</body>
+</html>

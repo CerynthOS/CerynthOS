@@ -34,6 +34,13 @@ GUARD_EXEC="$BIN/cerynth-guard-exec" cargo test -q -p cerynth-guardd --test mana
     >"$OUT/contract-test.log" 2>&1
 CONTRACT_RC=$?
 
+echo "console + guardd end-to-end test..."
+GUARDD="$BIN/cerynth-guardd" GUARD_EXEC="$BIN/cerynth-guard-exec" \
+    python3 -m unittest apps/cerynth-console/test_console.py -v >"$OUT/console-test.log" 2>&1
+CONSOLE_RC=$?
+# The contract and console logs feed the unit-test totals below.
+cat "$OUT/console-test.log" >>"$OUT/contract-test.log"
+
 echo "boundary suite..."
 GUARD_LAUNCHER="$BIN/cerynth-guard-run" tests/security/sandbox-boundary.sh >"$OUT/boundary.log" 2>&1
 BOUNDARY_RC=$?
@@ -149,4 +156,4 @@ print(md)
 PY
 STATUS=$?
 echo "report: $OUT"
-exit $(( UNIT_RC || CONTRACT_RC || BOUNDARY_RC || ADVERSARIAL_RC || STATUS ))
+exit $(( UNIT_RC || CONTRACT_RC || CONSOLE_RC || BOUNDARY_RC || ADVERSARIAL_RC || STATUS ))
