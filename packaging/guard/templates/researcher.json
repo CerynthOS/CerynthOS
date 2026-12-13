@@ -1,0 +1,9 @@
+{
+  "description": "Web researcher: read-only workspace, any HTTPS site after approval (approve per site, or per session), no pushes.",
+  "capabilities": [
+    { "kind": "fs.write", "target": "workspace", "mode": "deny" },
+    { "kind": "tool.exec", "target": "*", "mode": "allow" },
+    { "kind": "inference.use", "target": "local", "mode": "allow" },
+    { "kind": "net.egress", "target": "*:443", "mode": "approval" }
+  ]
+}

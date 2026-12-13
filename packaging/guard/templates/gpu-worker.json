@@ -1,0 +1,7 @@
+{
+  "description": "GPU job runner: writable workspace, GPU render/compute nodes, no network, no pushes. VRAM budgets are the runtime's (cooperative unless the hardware partitions).",
+  "capabilities": [
+    { "kind": "tool.exec", "target": "*", "mode": "allow" },
+    { "kind": "gpu.use", "target": "*", "mode": "allow" }
+  ]
+}

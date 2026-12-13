@@ -120,7 +120,9 @@ impl AgentService {
         let registration = json!({"op":"register_session","registration":{
             "session_id":session.id,"parent_session_id":session.spec.runtime.parent_id,
             "mode":"managed","workspace":session.spec.workspace,"capabilities":policy.capabilities,
-            "harness":session.spec.harness,"remotes":policy.remotes}});
+            "harness":session.spec.harness,"remotes":policy.remotes,
+            // Lets Guard freeze the agent's processes when the user pauses it.
+            "systemd_unit":plan.unit}});
         let response = client.request(registration).await?;
         if !accepted(&response) {
             // Explicit denial of this new UUID grants no authority. Transport
