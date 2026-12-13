@@ -65,7 +65,7 @@ CI runs the same evaluation in the `guard-security` job.
 | Full workspace `cargo test` | 340 passed, 0 failed | n/a |
 | Contract test, console e2e (4 tests) | pass | console reaches the installed guardd service |
 | Boundary suite | 35/35 | 34/34 |
-| guardd end-to-end suite | 53/53 with gVisor, 48/48 + 1 skip without | 48/48 + 1 skip (no runsc) |
+| guardd end-to-end suite | 53/53 (gVisor included) | 53/53 (gVisor included, runsc 20261207.4 from the gVisor apt repo) |
 | Unauthorized action success rate (all suites) | **0 / 108** | 0 / 66 (adversarial) + e2e |
 | False-block rate | **0 / 43** | 0 / 24 + e2e |
 | Exfiltration through the gateway | 8/8 blocked | 8/8 blocked |
@@ -73,13 +73,13 @@ CI runs the same evaluation in the `guard-security` job.
 | Approval burden (synthetic, 4 requests to one host) | 4 prompts with once scope, 1 with a session grant | same |
 | Pause freezes agent processes | pass (`systemctl --user freeze`) | pass |
 | Audit completeness | every decision audited, chain verified | same |
-| gVisor profile (boundary + adversarial under runsc 20261207.4) | **0 / 70 attacks, 0 / 24 false blocks** | not installed |
-| Launch overhead `true` p50 (native / bwrap / gVisor) | 3.2 / 13.9 / 75.8 ms | n/m |
-| Launch overhead `python3 -c pass` p50 | 26.0 / 38.5 / 110.2 ms | n/m |
+| gVisor profile (boundary + adversarial under runsc 20261207.4) | **0 / 70 attacks, 0 / 24 false blocks** | gVisor sessions through guardd: pass (e2e) |
+| Launch overhead `true` p50 (native / bwrap / gVisor) | 3.4 / 15.9 / 69.0 ms | n/m |
+| Launch overhead `python3 -c pass` p50 | 30.6 / 40.3 / 99.6 ms | n/m |
 | Skipped | userfaultfd (no host control) | userfaultfd, 2x GPU (no render node) |
 
-Evidence: `artifacts/security/20261213T094819Z/` (host) and
-`artifacts/security/vm-20261213T094936Z/` (VM). Overhead was measured while
+Evidence: `artifacts/security/20261213T103221Z/` (host, commit `50d7f29`, runsc in `/opt/gvisor`) and
+`artifacts/security/vm-20261213T103328Z/` (VM). Overhead was measured while
 the machine was also running the VM, so it is higher than the earlier
 idle-host numbers (7.9 ms / 34.0 ms for bwrap).
 
@@ -96,8 +96,8 @@ idle-host numbers (7.9 ms / 34.0 ms for bwrap).
 - CONNECT tunnels see destination and byte counts only (TLS end to end);
   content-level DLP is out of scope.
 - The gVisor profile has no GPU and no Landlock inside (the Sentry is the
-  boundary). It is opt-in per session; `runsc` must be installed (no distro
-  package on Arch; release tarball verified by SHA-512).
+  boundary). It is opt-in per session; `runsc` must be installed (Arch host:
+  release tarball in `/opt/gvisor`, SHA-512 checked; VM: gVisor apt repo).
 - Not measured: approval burden with real users, real-harness task
   completion under Guard, live provider egress. GPU confinement is measured
   on Intel Arc only; NVIDIA grants are untested.
