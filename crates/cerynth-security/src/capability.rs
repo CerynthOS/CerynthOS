@@ -65,7 +65,9 @@ pub enum Mode {
     Deny,
 }
 
-/// One grant. `target` is an exact string or a prefix ending in `*`.
+/// One grant. `target` is an exact string, a prefix ending in `*`
+/// (`origin:refs/heads/agent/*`), or a suffix starting with `*`
+/// (`*.pypi.org:443`, for domains). A lone `*` matches everything.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Capability {
     pub kind: CapabilityKind,
@@ -96,23 +98,61 @@ impl Capability {
     }
 }
 
-/// `pattern` is either exact or `prefix*`. A lone `*` matches everything.
+enum Pattern<'a> {
+    Exact(&'a str),
+    Prefix(&'a str),
+    Suffix(&'a str),
+}
+
+fn parse(p: &str) -> Pattern<'_> {
+    if let Some(prefix) = p.strip_suffix('*') {
+        Pattern::Prefix(prefix)
+    } else if let Some(suffix) = p.strip_prefix('*') {
+        Pattern::Suffix(suffix)
+    } else {
+        Pattern::Exact(p)
+    }
+}
+
+/// `pattern` is exact, `prefix*` or `*suffix`. A lone `*` matches everything.
 #[must_use]
 pub fn pattern_matches(pattern: &str, value: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => value.starts_with(prefix),
-        None => pattern == value,
+    match parse(pattern) {
+        Pattern::Exact(p) => p == value,
+        Pattern::Prefix(p) => value.starts_with(p),
+        Pattern::Suffix(s) => value.ends_with(s),
     }
 }
 
 /// Does `outer` match every value `inner` can match?
 #[must_use]
 pub fn pattern_covers(outer: &str, inner: &str) -> bool {
-    match (outer.strip_suffix('*'), inner.strip_suffix('*')) {
-        (Some(o), Some(i)) => i.starts_with(o),
-        (Some(o), None) => inner.starts_with(o),
-        (None, Some(_)) => false,
-        (None, None) => outer == inner,
+    use Pattern::{Exact, Prefix, Suffix};
+    match (parse(outer), parse(inner)) {
+        (Prefix(o), Prefix(i)) => i.starts_with(o),
+        (Suffix(o), Suffix(i)) => i.ends_with(o),
+        (Prefix(o), Exact(i)) => i.starts_with(o),
+        (Suffix(o), Exact(i)) => i.ends_with(o),
+        // Only the match-everything prefix covers a suffix set and vice versa.
+        (Prefix(o), Suffix(_)) => o.is_empty(),
+        (Suffix(o), Prefix(_)) => o.is_empty(),
+        (Exact(_), Prefix(_) | Suffix(_)) => false,
+        (Exact(o), Exact(i)) => o == i,
+    }
+}
+
+/// Could some value match both patterns? Used to keep a stricter parent rule
+/// effective over a child rule that overlaps it.
+#[must_use]
+pub fn patterns_overlap(a: &str, b: &str) -> bool {
+    use Pattern::{Exact, Prefix, Suffix};
+    match (parse(a), parse(b)) {
+        (Exact(x), _) => pattern_matches(b, x),
+        (_, Exact(y)) => pattern_matches(a, y),
+        (Prefix(x), Prefix(y)) => x.starts_with(y) || y.starts_with(x),
+        (Suffix(x), Suffix(y)) => x.ends_with(y) || y.ends_with(x),
+        // "p*" and "*s" always share some value (p + s).
+        (Prefix(_), Suffix(_)) | (Suffix(_), Prefix(_)) => true,
     }
 }
 
@@ -162,10 +202,7 @@ impl CapabilitySet {
             // Any stricter parent rule overlapping the child rule must remain
             // effective. A broad allow must not erase a narrow approval rule.
             let parent_stricter = self.0.iter().any(|p| {
-                p.kind == c.kind
-                    && p.mode > c.mode
-                    && (pattern_covers(&p.target, &c.target)
-                        || pattern_covers(&c.target, &p.target))
+                p.kind == c.kind && p.mode > c.mode && patterns_overlap(&p.target, &c.target)
             });
             let covered = self.0.iter().any(|p| {
                 p.kind == c.kind
@@ -213,6 +250,36 @@ mod tests {
         assert!(pattern_covers("a*", "abc"));
         assert!(!pattern_covers("ab*", "a*"));
         assert!(!pattern_covers("abc", "a*"));
+        // Suffix patterns, for domains.
+        assert!(pattern_matches("*.pypi.org:443", "files.pypi.org:443"));
+        assert!(!pattern_matches(
+            "*.pypi.org:443",
+            "files.pypi.org.evil:443"
+        ));
+        assert!(!pattern_matches("*.pypi.org:443", "pypi.org:80"));
+        assert!(pattern_covers("*.pypi.org:443", "*.files.pypi.org:443"));
+        assert!(pattern_covers("*.pypi.org:443", "a.pypi.org:443"));
+        assert!(!pattern_covers("*.files.pypi.org:443", "*.pypi.org:443"));
+        assert!(!pattern_covers("files*", "*.org"));
+        assert!(pattern_covers("*", "*.org"));
+        assert!(patterns_overlap("a*", "*z"));
+        assert!(patterns_overlap("*.org:443", "evil.org:443"));
+        assert!(!patterns_overlap("*.org:443", "*.com:443"));
+    }
+
+    #[test]
+    fn suffix_rules_keep_parent_restrictions() {
+        let parent = CapabilitySet(vec![
+            cap(K::NetEgress, "*.pypi.org:443", Mode::Allow),
+            cap(K::NetEgress, "upload.pypi.org:443", Mode::Approval),
+        ]);
+        let narrow = CapabilitySet(vec![cap(K::NetEgress, "*.files.pypi.org:443", Mode::Allow)]);
+        assert!(parent.check_subset(&narrow).is_ok());
+        // Would hide the parent's approval rule for upload.pypi.org.
+        let broad = CapabilitySet(vec![cap(K::NetEgress, "*.pypi.org:443", Mode::Allow)]);
+        assert!(parent.check_subset(&broad).is_err());
+        let other = CapabilitySet(vec![cap(K::NetEgress, "*.org:443", Mode::Allow)]);
+        assert!(parent.check_subset(&other).is_err());
     }
 
     #[test]

@@ -11,12 +11,13 @@ pub mod audit;
 pub mod capability;
 pub mod confine;
 pub mod decision;
+pub mod gvisor;
 pub mod policy;
 pub mod profile;
 
 pub use capability::{Capability, CapabilityKind, CapabilitySet, Mode};
 pub use decision::{
-    Action, ActionRequest, ApprovalAnswer, ApprovalInfo, ApprovalResponse, Enforcement, Reason,
-    Risk, SecurityDecision, Verdict,
+    Action, ActionRequest, ApprovalAnswer, ApprovalInfo, ApprovalResponse, ApprovalScope,
+    Enforcement, Reason, Risk, SecurityDecision, Verdict,
 };
 pub use profile::{GuardSession, HostPaths, SandboxProfile, SessionMode};

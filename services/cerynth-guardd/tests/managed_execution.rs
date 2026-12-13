@@ -84,6 +84,8 @@ async fn managed_execution_and_cleanup() {
         },
         remotes: BTreeMap::new(),
         spawn_approval: None,
+        systemd_unit: None,
+        isolation: None,
     };
     assert!(matches!(
         client

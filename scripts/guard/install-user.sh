@@ -6,7 +6,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 cargo build -p cerynth-security -p cerynth-guardd --bins
 install -d -m 700 "$HOME/.local/bin" "$HOME/.config/cerynth" "$HOME/.local/state/cerynth/guard" "$HOME/.config/systemd/user"
-for binary in cerynth-guardd cerynth-guardctl cerynth-guard-exec cerynth-guard-run; do
+for binary in cerynth-guardd cerynth-guardctl cerynth-guard-exec cerynth-guard-run cerynth-guard-hook; do
     install -m 700 "target/debug/$binary" "$HOME/.local/bin/$binary"
 done
 install -m 600 packaging/systemd/cerynth-guardd-user.service "$HOME/.config/systemd/user/cerynth-guardd.service"
@@ -22,7 +22,8 @@ else:
         raise SystemExit('XDG_RUNTIME_DIR is required in a user login session')
     fields = {'runtime_dir': str(pathlib.Path(runtime) / 'cerynth-guard'),
               'state_dir': str(home / '.local/state/cerynth/guard'),
-              'guard_exec': str(home / '.local/bin/cerynth-guard-exec')}
+              'guard_exec': str(home / '.local/bin/cerynth-guard-exec'),
+              'guard_hook': str(home / '.local/bin/cerynth-guard-hook')}
     with config.open('x') as out:
         for key, value in fields.items():
             out.write(f'{key} = {json.dumps(value)}\n')

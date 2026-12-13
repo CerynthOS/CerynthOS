@@ -33,9 +33,12 @@ A capability is a typed grant attached to a session.
 { "kind": "tool.exec",   "target": "cargo" }
 ```
 
-`mode` is `"allow"` (default), `"approval"` or `"deny"`. `target` patterns use
-`*` only as a trailing wildcard. `workspace` is a symbolic target that
-resolves to the session's workspace path.
+`mode` is `"allow"` (default), `"approval"` or `"deny"`. A `target` is exact,
+a prefix pattern ending in `*` (`origin:refs/heads/agent/*`), or a suffix
+pattern starting with `*` (`*.pypi.org:443`, for domains). A lone `*` matches
+everything. `workspace` is a symbolic target that resolves to the session's
+workspace path. Ready-made sets for common roles are in
+`packaging/guard/templates/` (reviewer, coder, researcher, gpu-worker).
 
 Filesystem and GPU grants become mounts for the sandbox lifetime, so a mount
 can't ask for approval per operation. Profiles with `deny`/`approval` on
@@ -64,6 +67,7 @@ read-write.
   "context": {
     "harness": "opencode",
     "origin": "agent",
+    "task_id": "task-42",
     "provenance": ["file:/workspace/README.md"]
   }
 }
@@ -71,7 +75,8 @@ read-write.
 
 `context.origin` is one of `agent`, `user`, `system`. `provenance` is optional
 in v1alpha1; it records where the instruction came from, for the R4 research
-track.
+track. `task_id` (optional) names the runtime task the action belongs to; it
+is what a `task`-scoped approval grant is tied to.
 
 ## SecurityDecision (Guard → caller)
 
@@ -100,7 +105,11 @@ track.
 `reason` (stable codes, for UI text and tests):
 `policy_allow`, `policy_deny`, `policy_requires_approval`, `no_matching_capability`,
 `capability_exceeds_parent`, `approval_expired`, `approval_mismatch`,
-`session_unknown`, `session_not_managed`, `unknown_action_kind`, `guard_unavailable`.
+`session_unknown`, `session_not_managed`, `unknown_action_kind`, `guard_unavailable`,
+`approved_by_grant` (allowed by a standing task/session grant; `policy_id` is
+`grant:<grant_id>`), `session_paused` (the user paused the session or an
+ancestor), `credential_unavailable` (revoked, expired, wrong audience, or the
+helper that mints it failed).
 
 If Guard is unavailable, callers **must** treat the result as `deny` with
 `reason: guard_unavailable`. They must not fall back to allow.
@@ -126,8 +135,23 @@ guardd re-checks digest + expiry, executes the action itself, emits guard.approv
   "response": "approve", "responder": "uid:1000", "scope": "once" }
 ```
 
-`scope` is `once` in v1alpha1. Remembered approvals ("always allow this") are a
-v1beta1 topic, because they turn into policy and need their own review.
+`scope` is `once` (default), `task` or `session`:
+
+- `once`: this exact operation, one time.
+- `task`: a standing **grant** for later requests of the same session whose
+  `context.task_id` equals this request's. Refused when the request had no
+  `task_id`.
+- `session`: a grant for the rest of the session.
+
+A grant covers the approved `kind` and, by default, the exact approved
+target. The approver may set `grant_target` to a pattern; it must match the
+approved target and stay inside the session's own capability for that kind,
+so it can only narrow or keep, never widen. `grant_ttl_secs` sets the
+lifetime, capped by guardd's `grant_max_ttl_secs` (default 8 h). A `deny`
+capability or Cedar policy still wins over any grant. `session.spawn`
+approvals can't become grants. Grants live in guardd's memory: they end with
+the session and don't survive a guardd restart. The operator can list and
+revoke them (`grants`, `revoke_grant`).
 
 The digest is SHA-256 over the canonical JSON (sorted keys, no whitespace) of
 `{session_id, action}`. The desktop shows `summary`, but approves `digest`.
@@ -153,6 +177,50 @@ usual delegation checks (known parent, spawn limit, capability and remote
 subset) still run first; an over-wide child is rejected before any approval
 is created. `spawn_approval` is an optional, additive field of `Registration`.
 
+## Pause and resume
+
+`pause_session` withdraws a session's authority until `resume_session`: every
+decision is `deny` / `session_paused`, launch profiles and approvals for it
+are refused, its sub-agents are paused with it (`inherited`), and a paused
+parent can't register children. If the runtime gave the session's systemd
+unit at registration (`systemd_unit`, optional, e.g.
+`cerynth-agent-<id>.scope`), Guard also freezes its processes with
+`systemctl [--user] freeze` and thaws them on resume. Pauses survive a
+guardd restart.
+
+## Credentials
+
+Agents never see secret values. Vault entries (`vault_dir/<name>.json`,
+mode 0600) hold a stored secret or name a helper program that mints a
+short-lived one, plus optional `expires_at` and `audience` (URL prefixes the
+secret may be sent to). Each use is a lease (per session, at most
+`credential_lease_secs`) that the operator sees in `credentials` together
+with every credential's metadata, never its value. `revoke_credential` (one
+session, or all) takes effect on the next use and persists until
+`reinstate_credential`; `reload_credentials` re-reads the vault for
+rotation.
+
+## Operations (trusted control socket)
+
+All newline-delimited JSON `{"op": …}`; the session socket accepts only
+`decide` and `await_approval` for its own session.
+
+| `op` | Fields | Answer |
+|---|---|---|
+| `register_session` | `registration` (`systemd_unit`, `spawn_approval` optional) | `ok` or `decision` |
+| `end_session` | `session_id` | `ok` |
+| `decide` / `await_approval` | `request` / `approval_id` | `decision` |
+| `approve` | `response` (`scope`, `grant_target`, `grant_ttl_secs` optional) | `decision` |
+| `pending_approvals` | | `pending` (each with `grantable`, `task_id`) |
+| `launch_profile` | `session_id`, `cmd` | `launch` |
+| `sessions` | | `sessions` |
+| `pause_session` / `resume_session` | `session_id` (`reason`) | `paused` (`sessions` affected, `processes`: frozen/thawed/not_supplied/error) |
+| `grants` / `revoke_grant` | `session_id?` / `grant_id` | `grants` / `ok` |
+| `credentials` | | `credentials` |
+| `revoke_credential` / `reinstate_credential` / `reload_credentials` | `name`, `session_id?` | `ok` |
+| `explain` | `request` | `explanation`: decision, reason, policy, matching capabilities, grant, plain-language text. No side effects. |
+| `status`, `verify_audit`, `subscribe` | | |
+
 ## Events (`CerynthEvent` payloads, envelope owned by P4)
 
 | `type` | When | Key fields |
@@ -162,6 +230,10 @@ is created. `spawn_approval` is an optional, additive field of `Registration`.
 | `guard.approval.resolved` | Approved, denied or expired | `approval_id`, `response`, `executed` |
 | `guard.violation` | The sandbox blocked something outside a request (for example a seccomp kill) | `session_id`, `mechanism`, `detail` |
 | `guard.session.confined` | Sandbox created | `session_id`, `mode`, `profile`, `layers` |
+| `guard.grant.created` / `guard.grant.used` / `guard.grant.revoked` | Standing grants | `grant_id`, `session_id`, `kind`, `target`, `scope` |
+| `guard.session.paused` / `guard.session.resumed` / `guard.session.restored` | Pause, resume, restart | `session_id`, `sessions`, `processes` |
+| `guard.credential.leased` / `.used` / `.denied` / `.revoked` / `.reinstated` | Credential use | `credential`, `session_id`, reason (never the value) |
+| `guard.egress.connect` / `guard.egress.closed` | CONNECT tunnels | `session_id`, `target`, `address`, bytes |
 
 Events never contain secrets, raw prompts or file contents. `args` are
 included only for action kinds marked safe to log.

@@ -11,9 +11,14 @@
 //! [`verify`] rejects a log that is shorter than its checkpoint or whose
 //! record at the checkpoint position has a different hash. This detects a
 //! removed valid suffix (and a deleted log) as long as the checkpoint itself
-//! survives; an attacker able to rewrite both files can still truncate. For
-//! that, copy `<log>.head` somewhere the attacker can't write (e.g. a remote
-//! log sink) and compare it with [`read_checkpoint`].
+//! survives; an attacker able to rewrite both files can still truncate.
+//!
+//! External sink: [`AuditLog::with_sink`] also appends every checkpoint to a
+//! second file, meant to live where the log's writer can only append (a
+//! separate mount, `chattr +a`, or a file shipped off the machine), and
+//! optionally to the systemd journal. [`verify_with_sink`] then checks the
+//! log against the newest sink checkpoint as well, so rewriting the log and
+//! its `.head` together is no longer enough to hide a truncation.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -49,6 +54,8 @@ pub struct AuditLog {
     file: File,
     next_seq: u64,
     last_hash: String,
+    sink: Option<(PathBuf, File)>,
+    journald: bool,
 }
 
 impl AuditLog {
@@ -79,7 +86,42 @@ impl AuditLog {
             file,
             next_seq,
             last_hash,
+            sink: None,
+            journald: false,
         })
+    }
+
+    /// Also append every checkpoint to `sink` (created 0600 if missing) and,
+    /// if `journald`, send it to the systemd journal. The log must already
+    /// verify against the sink, so a log truncated while guardd was down is
+    /// refused here.
+    ///
+    /// # Errors
+    /// The sink can't be opened, or the log doesn't match it.
+    pub fn with_sink(mut self, sink: Option<PathBuf>, journald: bool) -> anyhow::Result<Self> {
+        if let Some(sink) = sink {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&sink)?;
+            verify_with_sink(&self.path, Some(&sink)).map_err(|e| {
+                anyhow::anyhow!(
+                    "audit log {} does not match its sink {}: {e}",
+                    self.path.display(),
+                    sink.display()
+                )
+            })?;
+            self.sink = Some((sink, file));
+        }
+        self.journald = journald;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn sink_path(&self) -> Option<PathBuf> {
+        self.sink.as_ref().map(|(p, _)| p.clone())
     }
 
     /// Append one record and flush it to disk.
@@ -103,13 +145,20 @@ impl AuditLog {
         self.file.sync_data()?;
         self.next_seq += 1;
         self.last_hash.clone_from(&rec.hash);
-        write_checkpoint(
-            &self.path,
-            &Checkpoint {
-                records: self.next_seq,
-                last_hash: self.last_hash.clone(),
-            },
-        )?;
+        let cp = Checkpoint {
+            records: self.next_seq,
+            last_hash: self.last_hash.clone(),
+        };
+        write_checkpoint(&self.path, &cp)?;
+        if let Some((_, sink)) = &mut self.sink {
+            let mut line = serde_json::to_vec(&cp)?;
+            line.push(b'\n');
+            sink.write_all(&line)?;
+            sink.sync_data()?;
+        }
+        if self.journald {
+            journald_checkpoint(&cp);
+        }
         Ok(rec)
     }
 
@@ -188,20 +237,72 @@ fn write_checkpoint(log: &Path, cp: &Checkpoint) -> std::io::Result<()> {
     std::fs::rename(&tmp, &path)
 }
 
+/// Best effort: the journal is a second witness, never a reason to stop.
+fn journald_checkpoint(cp: &Checkpoint) {
+    let msg = format!(
+        "MESSAGE=cerynth guard audit checkpoint {} {}\nSYSLOG_IDENTIFIER=cerynth-guardd\nCERYNTH_AUDIT_RECORDS={}\nCERYNTH_AUDIT_HASH={}\n",
+        cp.records, cp.last_hash, cp.records, cp.last_hash
+    );
+    if let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() {
+        let _ = sock.send_to(msg.as_bytes(), "/run/systemd/journal/socket");
+    }
+}
+
+/// The newest checkpoint in an external sink, `None` if it is empty or
+/// missing.
+///
+/// # Errors
+/// The sink exists but a line is not a checkpoint.
+pub fn read_sink(sink: &Path) -> Result<Option<Checkpoint>, VerifyError> {
+    let text = match std::fs::read_to_string(sink) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(VerifyError::Io(e)),
+    };
+    let mut newest: Option<Checkpoint> = None;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let cp: Checkpoint = serde_json::from_str(line)
+            .map_err(|e| VerifyError::BadCheckpoint(format!("sink: {e}")))?;
+        if newest.as_ref().is_none_or(|n| cp.records >= n.records) {
+            newest = Some(cp);
+        }
+    }
+    Ok(newest)
+}
+
+/// [`verify`], plus the newest checkpoint of an external sink.
+///
+/// # Errors
+/// The first problem found.
+pub fn verify_with_sink(
+    path: impl AsRef<Path>,
+    sink: Option<&Path>,
+) -> Result<Verified, VerifyError> {
+    let extra = match sink {
+        Some(s) => read_sink(s)?,
+        None => None,
+    };
+    verify_against(path.as_ref(), extra)
+}
+
 /// Verify a whole log file, and its checkpoint if it has one.
 ///
 /// # Errors
 /// The first problem found.
 pub fn verify(path: impl AsRef<Path>) -> Result<Verified, VerifyError> {
-    let path = path.as_ref();
+    verify_against(path.as_ref(), None)
+}
+
+fn verify_against(path: &Path, sink: Option<Checkpoint>) -> Result<Verified, VerifyError> {
     let checkpoint = read_checkpoint(path)?;
+    let checkpoints: Vec<Checkpoint> = checkpoint.iter().cloned().chain(sink).collect();
     let file = match File::open(path) {
         Ok(f) => f,
         // A deleted log whose checkpoint survives is a truncation to zero.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return match checkpoint {
-                Some(cp) if cp.records > 0 => Err(VerifyError::Truncated {
-                    expected: cp.records,
+            return match checkpoints.iter().map(|c| c.records).max() {
+                Some(records) if records > 0 => Err(VerifyError::Truncated {
+                    expected: records,
                     found: 0,
                 }),
                 _ => Err(VerifyError::Io(e)),
@@ -239,13 +340,13 @@ pub fn verify(path: impl AsRef<Path>) -> Result<Verified, VerifyError> {
         }
         prev = rec.hash;
         n += 1;
-        if let Some(cp) = &checkpoint {
+        for cp in &checkpoints {
             if n == cp.records && prev != cp.last_hash {
                 return Err(VerifyError::CheckpointMismatch { seq: n - 1 });
             }
         }
     }
-    if let Some(cp) = checkpoint {
+    for cp in checkpoints {
         // A log longer than its checkpoint is fine: a crash can land between
         // the record's fsync and the checkpoint rename.
         if n < cp.records || (cp.records == 0 && cp.last_hash != GENESIS) {
@@ -338,6 +439,53 @@ mod tests {
         assert!(verify(&p).is_err());
         let _ = std::fs::remove_file(checkpoint_path(&p));
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn sink_detects_truncation_even_when_head_is_rewritten() {
+        let p = tmp("sink");
+        let sink = p.with_extension("sink");
+        let mut log = AuditLog::open(&p)
+            .unwrap()
+            .with_sink(Some(sink.clone()), false)
+            .unwrap();
+        for i in 0..3 {
+            log.append("guard.decision", serde_json::json!({ "i": i }))
+                .unwrap();
+        }
+        drop(log);
+        assert_eq!(read_sink(&sink).unwrap().unwrap().records, 3);
+        assert_eq!(verify_with_sink(&p, Some(&sink)).unwrap().records, 3);
+        // Attacker truncates the log AND rewrites the local checkpoint.
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        std::fs::write(&p, format!("{}\n", lines[0])).unwrap();
+        write_checkpoint(
+            &p,
+            &Checkpoint {
+                records: 1,
+                last_hash: serde_json::from_str::<AuditRecord>(lines[0]).unwrap().hash,
+            },
+        )
+        .unwrap();
+        assert!(verify(&p).is_ok(), "the local checkpoint alone is fooled");
+        assert!(matches!(
+            verify_with_sink(&p, Some(&sink)),
+            Err(VerifyError::Truncated {
+                expected: 3,
+                found: 1
+            })
+        ));
+        // And guardd refuses to resume writing such a log.
+        assert!(
+            AuditLog::open(&p)
+                .unwrap()
+                .with_sink(Some(sink.clone()), false)
+                .is_err()
+        );
+        for f in [checkpoint_path(&p), sink, p] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     #[test]

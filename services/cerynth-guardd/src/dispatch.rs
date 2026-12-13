@@ -106,23 +106,76 @@ pub async fn dispatch(guard: &Arc<Guard>, caller: Caller, req: Request) -> Respo
             Ok(argv) => Response::Launch { argv },
             Err(m) => denied(Reason::PolicyDeny, m),
         },
-        Request::VerifyAudit => match cerynth_security::audit::verify(guard.audit_path()) {
+        Request::VerifyAudit => match guard.verify_audit() {
             Ok(v) => Response::Audit {
                 records: v.records,
                 last_hash: v.last_hash,
             },
-            // Also covers truncation against the `<log>.head` checkpoint.
+            // Also covers truncation against `<log>.head` and the sink.
             Err(e) => Response::error("audit_broken", e.to_string()),
         },
         Request::Status => {
             let (sessions, pending_approvals) = guard.counts();
+            let (paused_sessions, grants) = guard.extra_counts();
             Response::Status {
                 sessions,
                 pending_approvals,
                 policy: guard.cfg.policy_source.clone(),
                 audit: guard.audit_path().display().to_string(),
+                paused_sessions,
+                grants,
+                credentials: guard.vault.names().len(),
             }
         }
+        Request::Sessions => Response::Sessions {
+            sessions: guard.sessions(),
+        },
+        Request::PauseSession { session_id, reason } => {
+            match guard.pause(session_id, reason).await {
+                Ok((sessions, processes)) => Response::Paused {
+                    sessions,
+                    processes,
+                },
+                Err((r, m)) => denied(r, m),
+            }
+        }
+        Request::ResumeSession { session_id } => match guard.resume(session_id).await {
+            Ok((sessions, processes)) => Response::Paused {
+                sessions,
+                processes,
+            },
+            Err((r, m)) => denied(r, m),
+        },
+        Request::Grants { session_id } => Response::Grants {
+            grants: guard.grants(session_id),
+        },
+        Request::RevokeGrant { grant_id } => {
+            if guard.revoke_grant(grant_id) {
+                Response::Ok
+            } else {
+                Response::error("grant_unknown", "no such grant")
+            }
+        }
+        Request::Credentials => Response::Credentials {
+            credentials: guard.credentials(),
+        },
+        Request::RevokeCredential { name, session_id } => {
+            match guard.revoke_credential(&name, session_id) {
+                Ok(()) => Response::Ok,
+                Err(m) => Response::error("revoke_failed", m),
+            }
+        }
+        Request::ReinstateCredential { name } => match guard.reinstate_credential(&name) {
+            Ok(()) => Response::Ok,
+            Err(m) => Response::error("reinstate_failed", m),
+        },
+        Request::ReloadCredentials => match guard.reload_credentials() {
+            Ok(_) => Response::Ok,
+            Err(e) => Response::error("vault_invalid", e.to_string()),
+        },
+        Request::Explain { request } => Response::Explanation {
+            explanation: guard.explain(&request),
+        },
         Request::Subscribe => Response::error(
             "unsupported",
             "event streaming is provided by the transport (guard.events channel)",

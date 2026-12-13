@@ -138,7 +138,8 @@ class ConsoleEndToEnd(unittest.TestCase):
         self.assertEqual(r["decision"]["decision"], "approval_required")
         approval = r["decision"]["approval"]
 
-        pending = self.call("/api/guard", {"op": "pending_approvals"})[1]["approvals"]
+        pending = [p for p in self.call("/api/guard", {"op": "pending_approvals"})[1]["approvals"]
+                   if p["session_id"] == parent]
         self.assertEqual([p["approval"]["approval_id"] for p in pending], [approval["approval_id"]])
         self.assertEqual(pending[0]["action"]["kind"], "session.spawn")
 
@@ -157,7 +158,7 @@ class ConsoleEndToEnd(unittest.TestCase):
                                                        spawn_approval=approval["approval_id"]))[1]
         self.assertEqual(r["type"], "ok", r)
         status = self.call("/api/guard", {"op": "status"})[1]
-        self.assertEqual(status["sessions"], 2)
+        self.assertGreaterEqual(status["sessions"], 2)
 
         audit = self.call("/api/guard", {"op": "verify_audit"})[1]
         self.assertEqual(audit["type"], "audit", audit)
@@ -169,6 +170,48 @@ class ConsoleEndToEnd(unittest.TestCase):
         self.assertIn("guard.approval.requested", kinds)
         self.assertIn("guard.approval.resolved", kinds)
         self.assertIn("guard.session.registered", kinds)
+
+    def test_guard_controls_as_the_ui_sends_them(self):
+        g = lambda body: self.call("/api/guard", body)[1]
+        sid = str(uuid.uuid4())
+        caps = [{"kind": "net.egress", "target": "*.example.org:443", "mode": "approval"}]
+        self.assertEqual(g(self.registration(sid, caps=caps))["type"], "ok")
+        req = lambda target: {"schema": "cerynth.guard/v1alpha1", "request_id": str(uuid.uuid4()),
+                              "session_id": sid, "action": {"kind": "net.egress", "target": target, "args": {}},
+                              "context": {"origin": "user"}}
+        # Explain: plain-language answer, nothing queued.
+        e = g({"op": "explain", "request": req("a.example.org:443")})
+        self.assertEqual(e["explanation"]["decision"], "approval_required", e)
+        self.assertFalse([p for p in g({"op": "pending_approvals"})["approvals"] if p["session_id"] == sid])
+        # Session-scoped approval with a narrowed target creates a revocable grant.
+        d = g({"op": "decide", "request": req("a.example.org:443")})["decision"]
+        pend = [p for p in g({"op": "pending_approvals"})["approvals"] if p["session_id"] == sid][0]
+        self.assertTrue(pend["grantable"])
+        r = g({"op": "approve", "response": {"schema": "cerynth.guard/v1alpha1",
+              "approval_id": d["approval"]["approval_id"], "digest": d["approval"]["digest"],
+              "response": "approve", "responder": "cerynth-console", "scope": "session",
+              "grant_target": "a.example.org:443", "grant_ttl_secs": 600}})
+        self.assertEqual(r["decision"]["decision"], "allow", r)
+        grants = g({"op": "grants"})["grants"]
+        self.assertEqual([(x["session_id"], x["target"]) for x in grants], [(sid, "a.example.org:443")])
+        self.assertEqual(g({"op": "decide", "request": req("a.example.org:443")})["decision"]["decision"], "allow")
+        self.assertEqual(g({"op": "revoke_grant", "grant_id": grants[0]["grant_id"]})["type"], "ok")
+        self.assertEqual(g({"op": "decide", "request": req("a.example.org:443")})["decision"]["decision"],
+                         "approval_required")
+        # Pause and resume.
+        r = g({"op": "pause_session", "session_id": sid, "reason": "console test"})
+        self.assertEqual(r["type"], "paused", r)
+        view = [s for s in g({"op": "sessions"})["sessions"] if s["session_id"] == sid][0]
+        self.assertEqual(view["paused"]["reason"], "console test")
+        self.assertEqual(g({"op": "decide", "request": req("a.example.org:443")})["decision"]["reason"],
+                         "session_paused")
+        self.assertEqual(g({"op": "resume_session", "session_id": sid})["type"], "paused")
+        self.assertNotIn("paused", [s for s in g({"op": "sessions"})["sessions"] if s["session_id"] == sid][0])
+        # Credentials: listing works without a vault; unknown names are errors.
+        self.assertEqual(g({"op": "credentials"})["credentials"], [])
+        self.assertEqual(g({"op": "revoke_credential", "name": "nope"})["type"], "error")
+        self.assertEqual(g({"op": "reload_credentials"})["type"], "ok")
+        self.assertEqual(g({"op": "end_session", "session_id": sid})["type"], "ok")
 
 
 if __name__ == "__main__":

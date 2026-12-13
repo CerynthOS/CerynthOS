@@ -209,6 +209,42 @@ async fn accept_loop(
     }
 }
 
+/// Re-create the session and egress sockets of a session restored from the
+/// state file. A leftover socket at the path (from the previous guardd) is
+/// replaced; any other kind of file there is an error.
+fn rebind_session(guard: &Arc<Guard>, id: Uuid, sessions: &Sessions) -> anyhow::Result<()> {
+    let paths = [
+        guard.session_socket(id),
+        guard
+            .cfg
+            .runtime_dir
+            .join("sessions")
+            .join(format!("{id}.egress.sock")),
+    ];
+    for p in &paths {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            anyhow::ensure!(
+                m.file_type().is_socket() && m.uid() == nix::unistd::geteuid().as_raw(),
+                "{} exists and is not our stale socket",
+                p.display()
+            );
+            std::fs::remove_file(p)?;
+        }
+    }
+    let listener = bind(&paths[0])?;
+    let egress = bind(&paths[1])?;
+    let g = guard.clone();
+    let s = sessions.clone();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            () = accept_loop(listener, g.clone(), Caller::Session(id), s) => {},
+            _ = crate::egress::serve(egress, g, id) => {},
+        }
+    });
+    sessions.lock().unwrap().insert(id, task);
+    Ok(())
+}
+
 /// Run until Ctrl-C. Existing socket paths cause startup failure.
 pub async fn serve(guard: Arc<Guard>) -> anyhow::Result<()> {
     private_dir(&guard.cfg.runtime_dir)?;
@@ -216,6 +252,12 @@ pub async fn serve(guard: Arc<Guard>) -> anyhow::Result<()> {
     let path: PathBuf = guard.cfg.runtime_dir.join("guard.sock");
     let listener = bind(&path)?;
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    for id in guard.session_ids() {
+        if let Err(e) = rebind_session(&guard, id, &sessions) {
+            // Unreachable sessions keep their state; the runtime can end them.
+            eprintln!("cerynth-guardd: session {id} restored without sockets: {e:#}");
+        }
+    }
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         () = accept_loop(listener, guard.clone(), Caller::Trusted, sessions.clone()) => {},

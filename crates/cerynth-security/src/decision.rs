@@ -34,6 +34,10 @@ pub struct RequestContext {
     pub origin: Origin,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provenance: Vec<String>,
+    /// The runtime's task this request belongs to. A `task`-scoped approval
+    /// grant only covers requests carrying the same task id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +111,13 @@ pub enum Reason {
     CallerNotAuthorized,
     GuardUnavailable,
     BrokerFailed,
+    /// Allowed by a standing grant the user created when approving an
+    /// earlier request with a `task` or `session` scope.
+    ApprovedByGrant,
+    /// The user paused the session: it may do nothing until resumed.
+    SessionPaused,
+    /// The credential expired, was revoked, or is not valid for this target.
+    CredentialUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +212,19 @@ pub enum ApprovalAnswer {
     Deny,
 }
 
+/// How far an approval reaches (master plan §7.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalScope {
+    /// Only this exact operation (bound by its digest). The default.
+    #[default]
+    Once,
+    /// Also later requests of the same kind and target in the same task.
+    Task,
+    /// Also later requests of the same kind and target in this session.
+    Session,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalResponse {
     pub schema: String,
@@ -209,6 +233,34 @@ pub struct ApprovalResponse {
     pub response: ApprovalAnswer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub responder: Option<String>,
+    /// `task` or `session` turns an approval into a standing grant.
+    #[serde(default)]
+    pub scope: ApprovalScope,
+    /// Modified scope: the grant's target pattern (`exact`, `prefix*` or `*suffix`).
+    /// It must match the approved target and stay inside the session's own
+    /// capability; it can only narrow, never widen. Default: the exact target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_target: Option<String>,
+    /// Grant lifetime; capped by guardd's `grant_max_ttl_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_ttl_secs: Option<u64>,
+}
+
+impl ApprovalResponse {
+    /// A plain approve/deny for exactly one operation.
+    #[must_use]
+    pub fn once(info: &ApprovalInfo, response: ApprovalAnswer) -> Self {
+        Self {
+            schema: SCHEMA.into(),
+            approval_id: info.approval_id,
+            digest: info.digest.clone(),
+            response,
+            responder: None,
+            scope: ApprovalScope::Once,
+            grant_target: None,
+            grant_ttl_secs: None,
+        }
+    }
 }
 
 /// Canonical JSON: object keys sorted (recursively), no whitespace.

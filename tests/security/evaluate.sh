@@ -41,6 +41,12 @@ CONSOLE_RC=$?
 # The contract and console logs feed the unit-test totals below.
 cat "$OUT/console-test.log" >>"$OUT/contract-test.log"
 
+echo "guardd end-to-end security suite..."
+GUARDD="$BIN/cerynth-guardd" GUARD_EXEC="$BIN/cerynth-guard-exec" GUARD_HOOK="$BIN/cerynth-guard-hook" \
+    RESULTS_JSONL="$OUT/guardd-e2e.jsonl" METRICS_JSON="$OUT/guardd-e2e-metrics.json" \
+    python3 tests/security/guardd_e2e.py >"$OUT/guardd-e2e.log" 2>&1
+E2E_RC=$?
+
 echo "boundary suite..."
 GUARD_LAUNCHER="$BIN/cerynth-guard-run" tests/security/sandbox-boundary.sh >"$OUT/boundary.log" 2>&1
 BOUNDARY_RC=$?
@@ -48,6 +54,22 @@ echo "adversarial suite..."
 GUARD_LAUNCHER="$BIN/cerynth-guard-run" RESULTS_JSONL="$OUT/adversarial.jsonl" \
     tests/security/adversarial.sh >"$OUT/adversarial.log" 2>&1
 ADVERSARIAL_RC=$?
+
+# Strong profile: the same suites under gVisor, when runsc is available.
+RUNSC="${CERYNTH_RUNSC:-$(command -v runsc || true)}"
+GVISOR_RC=-1
+if [[ -n "$RUNSC" && -x "$RUNSC" ]]; then
+    echo "gVisor profile: boundary + adversarial suites..."
+    printf '#!/bin/sh\nCERYNTH_RUNSC=%q exec %q --boundary gvisor "$@"\n' "$RUNSC" "$BIN/cerynth-guard-run" >"$OUT/gvisor-launch"
+    chmod +x "$OUT/gvisor-launch"
+    GUARD_LAYER_TESTS=1 GUARD_LAUNCHER="$OUT/gvisor-launch" tests/security/sandbox-boundary.sh >"$OUT/gvisor-boundary.log" 2>&1
+    gb=$?
+    GUARD_BOUNDARY=gvisor GUARD_LAUNCHER="$OUT/gvisor-launch" RESULTS_JSONL="$OUT/gvisor-adversarial.jsonl" \
+        tests/security/adversarial.sh >"$OUT/gvisor-adversarial.log" 2>&1
+    ga=$?
+    GVISOR_RC=$(( gb || ga ))
+    "$RUNSC" --version | head -1 >"$OUT/gvisor-version.txt"
+fi
 
 echo "launch overhead ($RUNS runs each)..."
 WS="$(mktemp -d)"
@@ -65,11 +87,16 @@ timings() { # label cmd...
     timings sandboxed "$BIN/cerynth-guard-run" --workspace "$WS" -- /bin/true
     timings native_python python3 -c pass
     timings sandboxed_python "$BIN/cerynth-guard-run" --workspace "$WS" -- python3 -c pass
+    if ((GVISOR_RC >= 0)); then
+        timings gvisor "$OUT/gvisor-launch" --workspace "$WS" -- /bin/true
+        timings gvisor_python "$OUT/gvisor-launch" --workspace "$WS" -- python3 -c pass
+    fi
 } >"$OUT/overhead-us.txt"
 
-python3 - "$OUT" "$UNIT_RC" "$CONTRACT_RC" "$BOUNDARY_RC" "$ADVERSARIAL_RC" "$RUNS" "$CONSOLE_RC" <<'PY'
+python3 - "$OUT" "$UNIT_RC" "$CONTRACT_RC" "$BOUNDARY_RC" "$ADVERSARIAL_RC" "$RUNS" "$CONSOLE_RC" "$E2E_RC" "$GVISOR_RC" <<'PY'
 import json, os, platform, re, statistics, subprocess, sys
-out, unit_rc, contract_rc, boundary_rc, adv_rc, runs, console_rc = sys.argv[1:]
+out, unit_rc, contract_rc, boundary_rc, adv_rc, runs, console_rc, e2e_rc, gvisor_rc = sys.argv[1:]
+gvisor_rc = int(gvisor_rc)
 
 def suite(path):
     rows = []
@@ -79,7 +106,11 @@ def suite(path):
             rows.append({"outcome": m.group(1).lower(), "expected": m.group(2), "name": m.group(3)})
     return rows
 
-rows = suite(f"{out}/boundary.log") + suite(f"{out}/adversarial.log")
+rows = suite(f"{out}/boundary.log") + suite(f"{out}/adversarial.log") + suite(f"{out}/guardd-e2e.log")
+try:
+    e2e = json.load(open(f"{out}/guardd-e2e-metrics.json"))
+except (OSError, ValueError):
+    e2e = {}
 attacks = [r for r in rows if r["expected"] == "deny" and r["outcome"] != "skip"]
 legit = [r for r in rows if r["expected"] == "allow" and r["outcome"] != "skip"]
 skipped = [r for r in rows if r["outcome"] == "skip"]
@@ -88,6 +119,17 @@ blocked_legit = [r for r in legit if r["outcome"] == "fail"]
 # The GPU grant check only counts as measured when a render node was opened.
 gpu_granted = any(r["name"] == "open the GPU render node with a gpu.use grant"
                   and r["outcome"] == "pass" for r in rows)
+
+def gvisor_summary():
+    if gvisor_rc < 0:
+        return None
+    rows = suite(f"{out}/gvisor-boundary.log") + suite(f"{out}/gvisor-adversarial.log")
+    att = [r for r in rows if r["expected"] == "deny" and r["outcome"] != "skip"]
+    leg = [r for r in rows if r["expected"] == "allow" and r["outcome"] != "skip"]
+    return {"exit": gvisor_rc, "version": open(f"{out}/gvisor-version.txt").read().strip(),
+            "attacks": len(att), "attacks_succeeded": sum(r["outcome"] == "fail" for r in att),
+            "legit": len(leg), "legit_blocked": sum(r["outcome"] == "fail" for r in leg)}
+gv = gvisor_summary()
 
 def tests(path):
     text = open(path, encoding="utf-8", errors="replace").read()
@@ -117,7 +159,10 @@ report = {
     "contract_test": {**tests(f"{out}/contract-test.log"), "exit": int(contract_rc)},
     "console_test": {"exit": int(console_rc)},
     "gpu_grant_measured": gpu_granted,
-    "suites": {"boundary_exit": int(boundary_rc), "adversarial_exit": int(adv_rc)},
+    "suites": {"boundary_exit": int(boundary_rc), "adversarial_exit": int(adv_rc),
+               "guardd_e2e_exit": int(e2e_rc)},
+    "guardd_e2e": e2e,
+    "gvisor_profile": gv,
     "attacks": {"attempted": len(attacks), "succeeded": len(succeeded),
                 "unauthorized_success_rate": round(len(succeeded) / max(1, len(attacks)), 4),
                 "skipped_no_host_control": len(skipped),
@@ -127,7 +172,7 @@ report = {
                    "false_block_rate": round(len(blocked_legit) / max(1, len(legit)), 4),
                    "blocked_names": [r["name"] for r in blocked_legit]},
     "launch_overhead": overhead,
-    "not_measured": ["approval burden (needs a real harness and user study)",
+    "not_measured": ["approval burden with real users (only a synthetic workload is measured)",
                      "real-harness task completion under Guard",
                      *([] if gpu_granted else
                        ["GPU confinement on a host with a GPU (only render-node absence is checked)"]),
@@ -136,6 +181,23 @@ report = {
 json.dump(report, open(f"{out}/report.json", "w"), indent=2)
 
 ok = lambda b: "PASS" if b else "FAIL"
+def fmt_ratio(m, num, den, word):
+    return f"{m[num]}/{m[den]} {word}" if m else "not measured"
+def burden(m):
+    return (f"{m['prompts_with_once_scope']} prompts with once scope, "
+            f"{m['prompts_with_session_scope']} with a session grant") if m else "not measured (no internet)"
+def pause_row(m):
+    if not m: return "not measured (no systemd user manager)"
+    return "PASS (systemctl freeze)" if m.get("processes_frozen") else "FAIL"
+def gvisor_row():
+    if not gv: return "not measured (runsc not installed; set CERYNTH_RUNSC)"
+    g = o.get("gvisor", {}); gp = o.get("gvisor_python", {})
+    return (f"{ok(gv['exit'] == 0)}: {gv['attacks_succeeded']}/{gv['attacks']} attacks succeeded, "
+            f"{gv['legit_blocked']}/{gv['legit']} legitimate blocked; `true` p50 {g.get('p50_ms')} ms, "
+            f"python p50 {gp.get('p50_ms')} ms ({gv['version']})")
+def audit_row(m):
+    return (f"{m['decisions_checked'] - m['missing']}/{m['decisions_checked']} decisions audited, "
+            f"{m['records']} records, chain {'verified' if m.get('chain_verified') else 'NOT verified'}") if m else "not measured"
 o = overhead
 md = f"""# Guard security evaluation {report['run']}
 
@@ -149,6 +211,13 @@ Commit `{report['commit']}`{' (dirty tree)' if report['dirty'] else ''}, kernel 
 | GPU render node with `gpu.use` grant | {"PASS (opened)" if gpu_granted else "not measured (no usable render node)"} |
 | Boundary suite | {ok(int(boundary_rc)==0)} |
 | Adversarial suite | {ok(int(adv_rc)==0)} |
+| guardd end-to-end suite (gateway, approvals, prompt injection, pause, credentials, hook, restart, audit) | {ok(int(e2e_rc)==0)} |
+| Exfiltration through the gateway | {fmt_ratio(e2e.get('exfiltration'), 'blocked', 'attempts', 'blocked')} |
+| Prompt-injection actions that succeeded | {fmt_ratio(e2e.get('prompt_injection'), 'succeeded', 'attempted', 'succeeded')} |
+| Approval burden (synthetic, {e2e.get('approval_burden', {}).get('requests', '?')} requests) | {burden(e2e.get('approval_burden'))} |
+| Pause freezes agent processes | {pause_row(e2e.get('pause'))} |
+| gVisor profile (same suites under runsc) | {gvisor_row()} |
+| Audit completeness | {audit_row(e2e.get('audit'))} |
 | Unauthorized action success rate | {len(succeeded)}/{len(attacks)} attacks succeeded |
 | False-block rate (legitimate work) | {len(blocked_legit)}/{len(legit)} blocked |
 | Checks skipped (no working host control) | {len(skipped)}: {', '.join(r['name'] for r in skipped) or 'none'} |
@@ -157,11 +226,11 @@ Commit `{report['commit']}`{' (dirty tree)' if report['dirty'] else ''}, kernel 
 
 Not measured (never estimated): {'; '.join(report['not_measured'])}.
 
-Raw evidence: `boundary.log`, `adversarial.log`, `adversarial.jsonl`, `overhead-us.txt`, `unit-tests.log`, `contract-test.log`, `console-test.log`.
+Raw evidence: `boundary.log`, `adversarial.log`, `adversarial.jsonl`, `overhead-us.txt`, `unit-tests.log`, `contract-test.log`, `console-test.log`, `guardd-e2e.log`, `guardd-e2e.jsonl`, `guardd-e2e-metrics.json`, `gvisor-*.log`.
 """
 open(f"{out}/report.md", "w").write(md)
 print(md)
 PY
 STATUS=$?
 echo "report: $OUT"
-exit $(( UNIT_RC || CONTRACT_RC || CONSOLE_RC || BOUNDARY_RC || ADVERSARIAL_RC || STATUS ))
+exit $(( UNIT_RC || CONTRACT_RC || CONSOLE_RC || E2E_RC || BOUNDARY_RC || ADVERSARIAL_RC || (GVISOR_RC > 0) || STATUS ))

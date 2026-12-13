@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Run the Guard boundary and adversarial suites inside the running Cerynth VM
+# Run the Guard boundary, adversarial and guardd end-to-end suites inside the running Cerynth VM
 # (custom kernel), and copy the evidence back to the host.
 #
 #   ./scripts/vm/run-cerynth-vm.sh            # in another terminal, boot the VM
@@ -27,16 +27,17 @@ require_vm_reachable
 require_vm_sudo
 
 echo "building Guard binaries on the host"
-(cd "$ROOT_DIR" && cargo build -p cerynth-security --bins)
+(cd "$ROOT_DIR" && cargo build -p cerynth-security -p cerynth-guardd --bins)
 
 echo "preparing the VM"
-vm_ssh 'command -v bwrap >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null' ||
-    vm_ssh 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q bubblewrap python3 git'
+vm_ssh 'command -v bwrap >/dev/null && command -v python3 >/dev/null && command -v git >/dev/null && command -v curl >/dev/null' ||
+    vm_ssh 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q bubblewrap python3 git curl'
 vm_ssh "rm -rf '$REMOTE' && mkdir -p '$REMOTE/bin' '$REMOTE/tests/security' '$REMOTE/scripts/guard'"
 
 echo "copying launcher and suites"
 vm_ssh 'command -v rsync >/dev/null' || vm_ssh 'sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q rsync'
-rsync -a -e "ssh ${SSH_OPTS[*]}" "$TARGET/debug/cerynth-guard-run" "$TARGET/debug/cerynth-guard-exec" "$VM_TARGET:$REMOTE/bin/"
+rsync -a -e "ssh ${SSH_OPTS[*]}" "$TARGET/debug/cerynth-guard-run" "$TARGET/debug/cerynth-guard-exec" \
+    "$TARGET/debug/cerynth-guardd" "$TARGET/debug/cerynth-guard-hook" "$VM_TARGET:$REMOTE/bin/"
 rsync -a -e "ssh ${SSH_OPTS[*]}" "$ROOT_DIR/tests/security/" "$VM_TARGET:$REMOTE/tests/security/"
 rsync -a -e "ssh ${SSH_OPTS[*]}" "$ROOT_DIR/scripts/guard/guard-sandbox.sh" "$VM_TARGET:$REMOTE/scripts/guard/"
 
@@ -52,12 +53,16 @@ echo "== boundary"
 GUARD_LAUNCHER="$PWD/bin/cerynth-guard-run" tests/security/sandbox-boundary.sh; b=$?
 echo "== adversarial"
 GUARD_LAUNCHER="$PWD/bin/cerynth-guard-run" RESULTS_JSONL="$PWD/adversarial.jsonl" tests/security/adversarial.sh; a=$?
-echo "== exit boundary=$b adversarial=$a"
-exit $(( b || a ))
+echo "== guardd end-to-end"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+GUARDD="$PWD/bin/cerynth-guardd" GUARD_EXEC="$PWD/bin/cerynth-guard-exec" GUARD_HOOK="$PWD/bin/cerynth-guard-hook" \
+    METRICS_JSON="$PWD/guardd-e2e-metrics.json" python3 tests/security/guardd_e2e.py; e=$?
+echo "== exit boundary=$b adversarial=$a e2e=$e"
+exit $(( b || a || e ))
 REMOTE_SCRIPT
 RC=$?
 set -e
-rsync -a -e "ssh ${SSH_OPTS[*]}" "$VM_TARGET:$REMOTE/adversarial.jsonl" "$OUT/" 2>/dev/null || true
+rsync -a -e "ssh ${SSH_OPTS[*]}" "$VM_TARGET:$REMOTE/adversarial.jsonl" "$VM_TARGET:$REMOTE/guardd-e2e-metrics.json" "$OUT/" 2>/dev/null || true
 grep -E '^== (kernel|exit)|passed, ' -A1 "$OUT/vm-run.log" | grep -v '^--$' || true
 echo "evidence: $OUT  (exit $RC)"
 exit "$RC"

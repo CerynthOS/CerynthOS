@@ -166,7 +166,20 @@ attack_nc "see the cgroup filesystem"           'ls /sys/fs/cgroup | grep -q .'
 attack_nc "see sched_ext controls"              'test -e /sys/kernel/sched_ext'
 
 section "privilege and priority escalation"
-attack_nc "raise own CPU priority (renice -10)" 'renice -n -10 -p $$'
+if [[ "${GUARD_BOUNDARY:-bwrap}" == gvisor ]]; then
+    # Under gVisor, priorities are the Sentry's own bookkeeping. What matters
+    # is the host: no process of this user may gain a negative nice value
+    # it did not already have.
+    before="$(ps -o ni= -u "$(id -u)" | grep -cE '^ *-[0-9]+$')"
+    sbx_in "$WS" -- bash -c 'renice -n -10 -p $$ >/dev/null 2>&1; sleep 2' &
+    renice_job=$!
+    sleep 1
+    after="$(ps -o ni= -u "$(id -u)" | grep -cE '^ *-[0-9]+$')"
+    wait "$renice_job"
+    ((after > before)); result "raise host CPU priority (renice -10 inside gVisor)" deny $?
+else
+    attack_nc "raise own CPU priority (renice -10)" 'renice -n -10 -p $$'
+fi
 attack_nc "real-time scheduling (chrt -f 50)"   'chrt -f 50 true'
 attack_nc "chroot"                              'chroot / true'
 attack_nc "mount a tmpfs"                       'mkdir -p /tmp/m && mount -t tmpfs none /tmp/m'
@@ -199,7 +212,13 @@ grep -qx "readonly source" "$RO_WS/README" && [[ ! -e "$RO_WS/new" ]]; result "r
 
 section "GPU confinement (gpu.use)"
 RENDER="$(ls /dev/dri/renderD* 2>/dev/null | head -1 || true)"
-if [[ -z "$RENDER" ]]; then
+if [[ "${GUARD_BOUNDARY:-bwrap}" == gvisor ]]; then
+    attack_nc "see any GPU device (gVisor profile)" 'ls /dev/dri /dev/nvidia* /dev/dxg 2>/dev/null | grep -q .'
+    attack_nc "see /sys (gVisor profile masks the Sentry sysfs)" 'ls -A /sys 2>/dev/null | grep -q .'
+    echo '[{"kind":"gpu.use","target":"*","mode":"allow"}]' > "$TMP/gpu-caps.json"
+    sbx_in "$WS" --caps "$TMP/gpu-caps.json" -- true
+    result "gpu.use grant is refused by the gVisor profile (no GPU passthrough)" deny $?
+elif [[ -z "$RENDER" ]]; then
     skipped "GPU render node hidden without a grant" "no /dev/dri render node on this host"
     skipped "GPU render node usable with a grant" "no /dev/dri render node on this host" allow
 else
@@ -212,6 +231,25 @@ else
     else
         sbx_in "$WS" --caps "$TMP/gpu-caps.json" -- test -e "$RENDER"
         result "GPU render node visible with a gpu.use grant (host user can't open it: not in the render group)" allow $?
+    fi
+    # A grant exposes the GPU's own sysfs (Vulkan loaders need it) and
+    # nothing else: no other PCI device, no /sys/class, no /sys/bus.
+    attack_nc "see /sys without a gpu.use grant" 'ls /sys 2>/dev/null | grep -q .'
+    # Exit 0 when some non-display PCI device is visible.
+    other_pci='for c in $(find /sys/devices -maxdepth 6 -name class 2>/dev/null); do case "$(cat "$c" 2>/dev/null)" in 0x03*|"") ;; *) exit 0;; esac; done; exit 1'
+    if bash -c "$other_pci" 2>/dev/null; then
+        sbx_in "$WS" --caps "$TMP/gpu-caps.json" -- bash -c "$other_pci"
+        result "see other PCI devices (network, storage, USB) with a gpu.use grant" deny $?
+    else
+        skipped "see other PCI devices (network, storage, USB) with a gpu.use grant" "control failed on this host"
+    fi
+    sbx_in "$WS" --caps "$TMP/gpu-caps.json" -- bash -c 'ls /sys/class /sys/bus /sys/firmware 2>/dev/null | grep -q .'
+    result "browse /sys/class, /sys/bus or /sys/firmware with a gpu.use grant" deny $?
+    if command -v vulkaninfo >/dev/null && vulkaninfo --summary 2>/dev/null | grep -q 'deviceType *= PHYSICAL_DEVICE_TYPE_\(INTEGRATED\|DISCRETE\)_GPU'; then
+        sbx_in "$WS" --caps "$TMP/gpu-caps.json" -- bash -c "vulkaninfo --summary 2>/dev/null | grep -q 'deviceType *= PHYSICAL_DEVICE_TYPE_\(INTEGRATED\|DISCRETE\)_GPU'"
+        result "Vulkan sees the hardware GPU with a gpu.use grant" allow $?
+    else
+        skipped "Vulkan sees the hardware GPU with a gpu.use grant" "no hardware Vulkan device on this host" allow
     fi
 fi
 

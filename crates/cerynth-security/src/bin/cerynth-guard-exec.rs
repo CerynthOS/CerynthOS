@@ -8,6 +8,11 @@
 //!
 //! Fails closed: if Landlock is unsupported or only partially enforced, it
 //! refuses to run the agent unless CERYNTH_GUARD_ALLOW_PARTIAL_LANDLOCK=1.
+//!
+//! Under gVisor (`--gvisor`, set only by the gVisor profile) the Sentry is
+//! the kernel boundary and implements no Landlock; this process then checks
+//! that it really runs on gVisor, skips Landlock and still applies seccomp
+//! (to the Sentry's own syscall table).
 
 use std::io;
 use std::net::{TcpListener, TcpStream};
@@ -36,6 +41,9 @@ struct Cli {
     egress_socket: Option<PathBuf>,
     #[arg(long)]
     egress_port: Option<u16>,
+    /// Running inside gVisor: verify that, and skip Landlock.
+    #[arg(long)]
+    gvisor: bool,
     /// Internal: run only the loopback forwarder.
     #[arg(long, hide = true)]
     forward_only: bool,
@@ -76,7 +84,17 @@ fn main() -> ExitCode {
     };
 
     // Confine first, so the forwarder child is confined too.
-    match apply_landlock(&cli.ro, &cli.rw) {
+    let landlock = if cli.gvisor {
+        let on_gvisor =
+            std::fs::read_to_string("/proc/version").is_ok_and(|v| v.contains("gvisor"));
+        if !on_gvisor {
+            return fail("--gvisor given but this is not a gVisor sandbox".into());
+        }
+        Ok(LandlockLevel::Full)
+    } else {
+        apply_landlock(&cli.ro, &cli.rw)
+    };
+    match landlock {
         Ok(LandlockLevel::Full) => {}
         Ok(level) if std::env::var_os("CERYNTH_GUARD_ALLOW_PARTIAL_LANDLOCK").is_some() => {
             eprintln!(
@@ -105,6 +123,7 @@ fn main() -> ExitCode {
         let me = std::env::current_exe()
             .unwrap_or_else(|_| PathBuf::from("/run/agent/cerynth-guard-exec"));
         if let Err(e) = Command::new(me)
+            .args(cli.gvisor.then_some("--gvisor"))
             .args([
                 "--forward-only",
                 "--egress-port",

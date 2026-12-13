@@ -80,7 +80,12 @@ without a decision, that is a bug.
 | S11 | Tamper with or flood the audit log | T1 | A7 | Log written by guardd outside the sandbox; append-only and hash-chained; rate limits | P1–P2 |
 | S12 | Escape through the terminal (TIOCSTI keystroke injection) | T1 | A3 | `--new-session` (no controlling TTY), plus kernel `dev.tty.legacy_tiocsti=0` where available | P0 ✅ |
 | S13 | Resource exhaustion (fork bomb, disk fill) | T1 | A8 | Person 1's cgroup limits (pids, memory, I/O); tmpfs size limits | P1 (with P1) |
-| S14 | Kernel attack surface through rarely used syscalls | T1 | A3 | seccomp denylist (`bpf`, `keyctl`, `ptrace` outside the sandbox, `mount`, `io_uring`, `userfaultfd`, …) | P2 |
+| S14 | Kernel attack surface through rarely used syscalls | T1 | A3 | seccomp denylist (`bpf`, `keyctl`, `ptrace` outside the sandbox, `mount`, `io_uring`, `userfaultfd`, …); for high-risk sessions the gVisor profile puts a user-space kernel in front of the host kernel | P2 ✅ |
+| S15 | Approval fatigue (users click "approve" on everything) | T1, T2 | A6 | Task/session-scoped grants, narrowed to a target pattern inside the capability, with TTL and revocation; `explain` shows why | ✅ |
+| S16 | Agent keeps acting while the user investigates | T1 | all | Pause: authority withdrawn for the session subtree and its processes frozen (systemd freezer) | ✅ |
+| S17 | Long-lived or leaked credentials | T1, T3 | A2 | Vault with expiry, audience, helper-minted short-lived tokens, per-session leases, immediate revocation; never in the sandbox | ✅ |
+| S18 | Egress to internal services (SSRF, cloud metadata, DNS rebinding) | T1, T2 | A1, A5 | CONNECT targets resolved by Guard and refused when non-public unless explicitly allowed; no DNS in the sandbox | ✅ |
+| S19 | Audit log truncated together with its head checkpoint | T1 (after a host compromise of the user) | A7 | Checkpoints also appended to an external sink and journald; verify against the sink | ✅ |
 
 ## 6. Agent modes and what Guard can honestly promise
 
@@ -103,13 +108,14 @@ The desktop must show these differently (Person 4). Guard must never show
 
 ## 8. Known gaps in the Sprint 1 prototype
 
-These are tracked for Sprint 2 onwards:
+Status as of 2026-12-13 (the Sprint 1 list, updated):
 
-1. `/etc` is mounted read-only in full. Files there that are readable by the user, which can include internal hostnames or VPN config, are visible to the agent. Mount only what tools need.
-2. There is no Landlock or seccomp layer yet. The mount namespace is currently the only filesystem boundary.
-3. No egress proxy yet, so network access is all or nothing (`--net`).
-4. The sandbox runs as the invoking user's UID mapped into a user namespace. A kernel user-namespace bug would expose that user's files. A dedicated per-agent UID is a Phase 2 option.
-5. There are no resource limits until Person 1's scopes exist.
+1. `/etc` is mounted read-only in full. Files there that are readable by the user, which can include internal hostnames or VPN config, are visible to the agent. **Still open**: mount only what tools need.
+2. ~~No Landlock or seccomp layer.~~ Done: Landlock and seccomp in every bubblewrap sandbox; gVisor profile available for high-risk sessions.
+3. ~~No egress proxy.~~ Done: fixed inference endpoints with credential injection plus capability-scoped CONNECT tunnels.
+4. The sandbox runs as the invoking user's UID mapped into a user namespace. A kernel user-namespace bug would expose that user's files. **Still open**: the gVisor profile reduces the kernel surface; a dedicated per-agent UID needs a privileged helper.
+5. Resource limits come from agentd's systemd scopes (P1/P3); Guard uses the same unit for pause.
+6. LSM profiles (AppArmor/SELinux): **not used**. Landlock already gives an unprivileged, per-sandbox filesystem allowlist; AppArmor/SELinux would need root-installed policy per distribution, and the hosts we test differ (Arch: no AppArmor; Ubuntu VM: AppArmor). Revisit for the packaged OS image, where Cerynth controls the policy.
 
 ## 9. Review checklist
 

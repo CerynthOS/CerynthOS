@@ -1,0 +1,8 @@
+{
+  "description": "Code reviewer / research reader: read-only workspace, no network, no pushes, no children. Its findings leave the sandbox only through the runtime.",
+  "capabilities": [
+    { "kind": "fs.write", "target": "workspace", "mode": "deny" },
+    { "kind": "tool.exec", "target": "*", "mode": "allow" },
+    { "kind": "inference.use", "target": "local", "mode": "allow" }
+  ]
+}

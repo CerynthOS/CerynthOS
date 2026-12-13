@@ -5,6 +5,7 @@
 //!   cerynth-guard-run --workspace DIR [--caps caps.json] -- CMD [ARGS...]
 //!   cerynth-guard-run --session session.json -- CMD [ARGS...]
 //!   cerynth-guard-run --workspace DIR --print -- CMD   # show the command line
+//!   cerynth-guard-run --boundary gvisor --workspace DIR -- CMD  # under runsc
 
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -35,6 +36,10 @@ struct Cli {
     /// Egress proxy socket on the host, bound to /run/agent/egress.sock.
     #[arg(long)]
     egress_socket: Option<PathBuf>,
+    /// Isolation boundary: bubblewrap (default) or gvisor (runsc, rootless;
+    /// set CERYNTH_RUNSC or put runsc on PATH).
+    #[arg(long, default_value = "bwrap", value_parser = ["bwrap", "gvisor"])]
+    boundary: String,
     /// Print the command line instead of running it.
     #[arg(long)]
     print: bool,
@@ -80,7 +85,25 @@ fn main() -> ExitCode {
             guard_exec,
             guard_socket: cli.guard_socket.clone(),
             egress_socket: cli.egress_socket.clone(),
+            guard_hook: None,
         };
+        if cli.boundary == "gvisor" {
+            let runsc = cerynth_security::gvisor::find_runsc()
+                .ok_or_else(|| anyhow::anyhow!("runsc not found (set CERYNTH_RUNSC)"))?;
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .map_or_else(std::env::temp_dir, PathBuf::from)
+                .join("cerynth-gvisor");
+            std::fs::create_dir_all(&base)?;
+            let id = format!("cerynth-{}", session.session_id);
+            let bundle = base.join(&id);
+            std::fs::create_dir(&bundle)?;
+            cerynth_security::gvisor::write_bundle(&profile, &host, &cli.cmd, &bundle)?;
+            let state = base.join("state");
+            std::fs::create_dir_all(&state)?;
+            return Ok(cerynth_security::gvisor::command_line(
+                &runsc, &state, &bundle, &id,
+            ));
+        }
         Ok(profile.command_line(&host, &cli.cmd))
     };
     let argv = match run() {
@@ -93,6 +116,24 @@ fn main() -> ExitCode {
     if cli.print {
         println!("{}", argv.join(" "));
         return ExitCode::SUCCESS;
+    }
+    if cli.boundary == "gvisor" {
+        // runsc needs the bundle while the sandbox runs: wait, then remove it.
+        let bundle = argv
+            .iter()
+            .find_map(|a| a.strip_prefix("--bundle="))
+            .map(PathBuf::from);
+        let status = Command::new(&argv[0]).args(&argv[1..]).status();
+        if let Some(b) = bundle {
+            let _ = std::fs::remove_dir_all(b);
+        }
+        return match status {
+            Ok(s) => ExitCode::from(s.code().map_or(128, |c| u8::try_from(c).unwrap_or(1))),
+            Err(e) => {
+                eprintln!("cerynth-guard-run: runsc: {e}");
+                ExitCode::from(127)
+            }
+        };
     }
     let err = Command::new(&argv[0]).args(&argv[1..]).exec();
     eprintln!("cerynth-guard-run: exec bwrap: {err}");

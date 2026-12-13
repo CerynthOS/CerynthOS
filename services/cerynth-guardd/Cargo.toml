@@ -12,6 +12,8 @@ anyhow = { workspace = true }
 axum = "0.8"
 cerynth-security = { path = "../../crates/cerynth-security" }
 hex = "0.4"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 clap = { workspace = true }
 libc = { workspace = true }
 nix = { workspace = true }

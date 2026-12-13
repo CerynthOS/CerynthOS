@@ -21,10 +21,11 @@ pub const AGENT_RUN_DIR: &str = "/run/agent";
 pub const GUARD_EXEC_IN_SANDBOX: &str = "/run/agent/cerynth-guard-exec";
 pub const GUARD_SOCKET_IN_SANDBOX: &str = "/run/agent/guard.sock";
 pub const EGRESS_SOCKET_IN_SANDBOX: &str = "/run/agent/egress.sock";
+pub const GUARD_HOOK_IN_SANDBOX: &str = "/run/agent/cerynth-guard-hook";
 /// The in-sandbox loopback port guard-exec forwards to the egress socket.
 pub const EGRESS_PORT: u16 = 8099;
 
-const SYSTEM_RO_DIRS: &[&str] = &[
+pub(crate) const SYSTEM_RO_DIRS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt",
 ];
 
@@ -61,6 +62,9 @@ pub struct HostPaths {
     pub guard_exec: PathBuf,
     pub guard_socket: Option<PathBuf>,
     pub egress_socket: Option<PathBuf>,
+    /// The Guard hook client, made available read-only in the sandbox so a
+    /// harness can ask Guard before running a tool.
+    pub guard_hook: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +73,12 @@ pub struct SandboxProfile {
     pub extra_ro: Vec<PathBuf>,
     pub extra_rw: Vec<PathBuf>,
     pub gpu_devices: Vec<PathBuf>,
+    /// With `gpu.use`: the sysfs directories of the granted GPUs' PCI
+    /// devices, mounted read-only. Mesa/Vulkan identify a DRM node through
+    /// `/sys/dev/char`; nothing else of `/sys` is exposed.
+    pub gpu_sysfs: Vec<PathBuf>,
+    /// `/sys/dev/char/<maj>:<min>` → relative target, for the GPU nodes.
+    pub gpu_char_links: Vec<(PathBuf, String)>,
     pub egress: bool,
     pub env: Vec<(String, String)>,
     /// The workspace is mounted read-only (`fs.write workspace deny`). Both
@@ -149,6 +159,7 @@ impl SandboxProfile {
         } else {
             Vec::new()
         };
+        let (gpu_sysfs, gpu_char_links) = gpu_sysfs_for(&gpu_devices);
         let egress = caps.of_kind(CapabilityKind::NetEgress).next().is_some()
             || caps.of_kind(CapabilityKind::InferenceUse).next().is_some();
         let mut env = vec![
@@ -176,6 +187,8 @@ impl SandboxProfile {
             extra_ro: abs(CapabilityKind::FsRead)?,
             extra_rw: abs(CapabilityKind::FsWrite)?,
             gpu_devices,
+            gpu_sysfs,
+            gpu_char_links,
             egress,
             env,
             workspace_readonly,
@@ -192,6 +205,9 @@ impl SandboxProfile {
             .collect();
         v.extend(self.extra_ro.iter().cloned());
         v.push(PathBuf::from(AGENT_RUN_DIR));
+        if !self.gpu_sysfs.is_empty() {
+            v.push(PathBuf::from("/sys"));
+        }
         if self.workspace_readonly {
             v.push(PathBuf::from("/workspace"));
         }
@@ -278,6 +294,20 @@ impl SandboxProfile {
                 p.display().to_string(),
             ]);
         }
+        for p in &self.gpu_sysfs {
+            a.extend([
+                "--ro-bind-try".into(),
+                p.display().to_string(),
+                p.display().to_string(),
+            ]);
+        }
+        for (link, target) in &self.gpu_char_links {
+            a.extend([
+                "--symlink".into(),
+                target.clone(),
+                link.display().to_string(),
+            ]);
+        }
         a.extend([
             if self.workspace_readonly {
                 "--ro-bind"
@@ -300,6 +330,16 @@ impl SandboxProfile {
                 "--bind".into(),
                 s.display().to_string(),
                 GUARD_SOCKET_IN_SANDBOX.into(),
+            ]);
+        }
+        if let Some(hook) = &host.guard_hook {
+            a.extend([
+                "--ro-bind".into(),
+                hook.display().to_string(),
+                GUARD_HOOK_IN_SANDBOX.into(),
+                "--setenv".into(),
+                "CERYNTH_GUARD_HOOK".into(),
+                GUARD_HOOK_IN_SANDBOX.into(),
             ]);
         }
         let egress_sock = host.egress_socket.as_ref().filter(|_| self.egress);
@@ -355,6 +395,67 @@ pub fn gpu_device_nodes() -> Vec<PathBuf> {
     v
 }
 
+/// For each GPU character device, the sysfs directory of its PCI device
+/// and the `/sys/dev/char` link pointing into it. Devices with no PCI parent
+/// (or no sysfs entry, like some NVIDIA control nodes) are skipped.
+#[must_use]
+pub fn gpu_sysfs_for(devices: &[PathBuf]) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    use std::os::unix::fs::FileTypeExt;
+    let mut nodes = Vec::new();
+    for d in devices {
+        if d.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(d) {
+                nodes.extend(rd.filter_map(Result::ok).map(|e| e.path()));
+            }
+        } else {
+            nodes.push(d.clone());
+        }
+    }
+    nodes.sort();
+    let is_bdf = |name: &str| {
+        // dddd:bb:dd.f
+        let b = name.as_bytes();
+        b.len() == 12 && b[4] == b':' && b[7] == b':' && b[10] == b'.'
+    };
+    let mut dirs = Vec::new();
+    let mut links = Vec::new();
+    for node in nodes {
+        let Ok(meta) = std::fs::metadata(&node) else {
+            continue;
+        };
+        if !meta.file_type().is_char_device() {
+            continue;
+        }
+        let rdev = std::os::unix::fs::MetadataExt::rdev(&meta);
+        let link = PathBuf::from(format!(
+            "/sys/dev/char/{}:{}",
+            libc::major(rdev),
+            libc::minor(rdev)
+        ));
+        let Ok(real) = link.canonicalize() else {
+            continue;
+        };
+        // The PCI device is the deepest ancestor named like a PCI address.
+        let Some(pci) = real
+            .ancestors()
+            .find(|a| a.file_name().and_then(|n| n.to_str()).is_some_and(is_bdf))
+        else {
+            continue;
+        };
+        if !pci.starts_with("/sys/devices/") {
+            continue;
+        }
+        let Ok(rel) = real.strip_prefix("/sys") else {
+            continue;
+        };
+        links.push((link, format!("../../{}", rel.display())));
+        if !dirs.iter().any(|d: &PathBuf| d == pci) {
+            dirs.push(pci.to_path_buf());
+        }
+    }
+    (dirs, links)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,6 +478,7 @@ mod tests {
         assert!(
             !p.egress && p.gpu_devices.is_empty() && p.extra_ro.is_empty() && p.extra_rw.is_empty()
         );
+        assert!(p.gpu_sysfs.is_empty() && !p.landlock_ro().contains(&PathBuf::from("/sys")));
         let argv = p.command_line(
             &HostPaths {
                 guard_exec: "/x/guard-exec".into(),

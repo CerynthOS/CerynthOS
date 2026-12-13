@@ -1,6 +1,18 @@
-//! Fixed-endpoint HTTP gateway. Clients use /<endpoint>/<provider-path> on
-//! sandbox loopback; they cannot supply an upstream host. HTTP/TLS parsing and
-//! streaming use Axum and reqwest. This is not a general CONNECT proxy.
+//! The session's only way off the machine. Two services on one socket:
+//!
+//! 1. Fixed inference endpoints: `/<endpoint>/<provider-path>` on sandbox
+//!    loopback (`inference.use`). Clients cannot supply an upstream host;
+//!    Guard attaches the endpoint's credential itself.
+//! 2. HTTPS `CONNECT host:port` tunnels (`net.egress host:port`). Each
+//!    connection is a Guard decision: deny, allow, or 403 with an approval id
+//!    (a task/session-scoped approval then lets later connections through).
+//!    The name is resolved once by guardd and only public addresses are
+//!    dialed (no DNS rebinding into the host or LAN) unless the target is in
+//!    `egress_private_allow`. Tunnels close when the session is paused or
+//!    ended. Plain-HTTP proxying is refused: Guard never sees TLS contents.
+//!
+//! The sandbox has no network namespace route of its own, so this is the
+//! enforcement point, not advice.
 use crate::{state::Guard, vault::Credential};
 use axum::{
     Router,
@@ -60,6 +72,9 @@ async fn forward(State(g): State<Gateway>, request: Request) -> Response {
 }
 async fn perform(g: Gateway, request: Request) -> Result<Response, (StatusCode, &'static str)> {
     let deny = || (StatusCode::FORBIDDEN, "endpoint access denied");
+    if request.method() == Method::CONNECT {
+        return Ok(connect(g, request).await);
+    }
     if request.method() != Method::POST && request.method() != Method::GET {
         return Err(deny());
     }
@@ -129,12 +144,16 @@ async fn perform(g: Gateway, request: Request) -> Result<Response, (StatusCode, 
         if decision.decision != Verdict::Allow {
             return Err(deny());
         }
-        match g.guard.vault.get(&name) {
-            Some(Credential::HttpHeader {
+        match g
+            .guard
+            .use_credential(g.session, &name, &endpoint.base_url)
+            .await
+        {
+            Ok(Credential::HttpHeader {
                 header,
                 value,
                 base_url,
-            }) if base_url == &endpoint.base_url => {
+            }) if base_url == endpoint.base_url => {
                 let key = reqwest::header::HeaderName::from_bytes(header.as_bytes())
                     .map_err(|_| deny())?;
                 // Credentials cannot alter routing or HTTP framing.
@@ -173,6 +192,203 @@ async fn perform(g: Gateway, request: Request) -> Result<Response, (StatusCode, 
         .body(Body::from_stream(reply.bytes_stream()))
         .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid upstream response"))
 }
+/// Is this address reachable on the public internet? (`IpAddr::is_global`
+/// is unstable; this follows the IANA special-purpose registries.)
+#[must_use]
+pub fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64/10 shared
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0/24
+                || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18/15 benchmarking
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // unique local
+                || (s[0] & 0xffc0) == 0xfe80 // link local
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x64 && s[1] == 0xff9b) // NAT64 (maps to v4)
+                || s[0] == 0x0100) // discard
+        }
+    }
+}
+
+fn tunnel_refused(status: StatusCode, message: &str, approval: Option<Uuid>) -> Response {
+    let mut r = Response::builder()
+        .status(status)
+        .header("content-type", "text/plain");
+    if let Some(id) = approval {
+        r = r.header("x-cerynth-approval-id", id.to_string());
+    }
+    r.body(Body::from(format!("{message}\n")))
+        .unwrap_or_else(|_| status.into_response())
+}
+
+/// `CONNECT host:port`: decide, resolve, dial, then splice bytes.
+async fn connect(g: Gateway, request: Request) -> Response {
+    let Some(authority) = request.uri().authority().cloned() else {
+        return tunnel_refused(StatusCode::BAD_REQUEST, "CONNECT needs host:port", None);
+    };
+    let Some(port) = authority.port_u16() else {
+        return tunnel_refused(
+            StatusCode::BAD_REQUEST,
+            "CONNECT needs an explicit port",
+            None,
+        );
+    };
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let decision = g
+        .guard
+        .decide(ActionRequest::new(
+            g.session,
+            CapabilityKind::NetEgress,
+            &target,
+            serde_json::json!({ "via": "connect" }),
+        ))
+        .await;
+    match decision.decision {
+        Verdict::Allow => {}
+        Verdict::ApprovalRequired => {
+            return tunnel_refused(
+                StatusCode::FORBIDDEN,
+                &format!("approval required to connect to {target}"),
+                decision.approval.map(|a| a.approval_id),
+            );
+        }
+        Verdict::Deny => {
+            let reason = serde_json::to_value(decision.reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            return tunnel_refused(
+                StatusCode::FORBIDDEN,
+                &format!("egress to {target} denied: {reason}"),
+                None,
+            );
+        }
+    }
+    // Resolve once, here; dial only the address we checked.
+    let private_ok = g
+        .guard
+        .cfg
+        .egress_private_allow
+        .iter()
+        .any(|p| cerynth_security::capability::pattern_matches(p, &target));
+    let addrs: Vec<std::net::SocketAddr> = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        Err(_) => match tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        {
+            Ok(Ok(a)) => a.collect(),
+            _ => return tunnel_refused(StatusCode::BAD_GATEWAY, "name resolution failed", None),
+        },
+    };
+    let usable: Vec<_> = addrs
+        .into_iter()
+        .filter(|a| private_ok || is_public(a.ip()))
+        .collect();
+    if usable.is_empty() {
+        let _ = g.guard.record(
+            "guard.egress.blocked_private",
+            serde_json::json!({ "session_id": g.session, "target": target }),
+        );
+        return tunnel_refused(
+            StatusCode::FORBIDDEN,
+            &format!("{target} resolves only to private or local addresses"),
+            None,
+        );
+    }
+    let mut upstream = None;
+    for addr in &usable {
+        if let Ok(Ok(s)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            upstream = Some((s, *addr));
+            break;
+        }
+    }
+    let Some((mut upstream, addr)) = upstream else {
+        return tunnel_refused(StatusCode::BAD_GATEWAY, "upstream unreachable", None);
+    };
+    if g
+        .guard
+        .record(
+            "guard.egress.connect",
+            serde_json::json!({ "session_id": g.session, "target": target, "address": addr.ip().to_string(),
+                                "request_id": decision.request_id }),
+        )
+        .is_err()
+    {
+        return tunnel_refused(StatusCode::SERVICE_UNAVAILABLE, "audit unavailable", None);
+    }
+    let guard = g.guard.clone();
+    let session = g.session;
+    tokio::spawn(async move {
+        let Ok(upgraded) = hyper::upgrade::on(request).await else {
+            return;
+        };
+        let mut client = hyper_util::rt::TokioIo::new(upgraded);
+        let splice = tokio::io::copy_bidirectional(&mut client, &mut upstream);
+        tokio::pin!(splice);
+        // Stop when the session is paused or ended, or after an hour.
+        let deadline = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(deadline);
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let (outcome, bytes) = loop {
+            tokio::select! {
+                r = &mut splice => break ("closed", r.unwrap_or((0, 0))),
+                () = &mut deadline => break ("time_limit", (0, 0)),
+                _ = tick.tick() => {
+                    if !guard.is_active(session) {
+                        break ("session_paused_or_ended", (0, 0));
+                    }
+                }
+            }
+        };
+        let _ = guard.record(
+            "guard.egress.closed",
+            serde_json::json!({ "session_id": session, "target": target, "outcome": outcome,
+                                "bytes_up": bytes.0, "bytes_down": bytes.1 }),
+        );
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::OK.into_response())
+}
+
 pub async fn serve(listener: UnixListener, guard: Arc<Guard>, session: Uuid) -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -271,6 +487,8 @@ mod tests {
                 },
                 remotes: Default::default(),
                 spawn_approval: None,
+                systemd_unit: None,
+                isolation: None,
             })
             .unwrap();
         let gateway = Gateway {
@@ -317,6 +535,143 @@ mod tests {
         );
         backend.abort();
     }
+    async fn connect_via(sock: &std::path::Path, target: &str) -> (String, tokio::net::UnixStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+        s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if s.read(&mut b).await.unwrap() == 0 {
+                break;
+            }
+            head.push(b[0]);
+        }
+        (String::from_utf8_lossy(&head).into_owned(), s)
+    }
+
+    #[tokio::test]
+    async fn connect_tunnels_are_capability_scoped_and_block_private_addresses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A local "upstream" that echoes.
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let allowed = format!("127.0.0.1:{port}");
+        let dir = tempfile::tempdir().unwrap();
+        let build = |private: Vec<String>| {
+            GuardConfig {
+                runtime_dir: dir.path().join(format!("run{}", private.len())),
+                state_dir: dir.path().join(format!("state{}", private.len())),
+                egress_private_allow: private,
+                persist_sessions: false,
+                ..Default::default()
+            }
+            .build()
+            .unwrap()
+        };
+        for private in [vec![], vec!["127.0.0.1:*".to_string()]] {
+            let guard = build(private.clone());
+            let id = Uuid::new_v4();
+            guard
+                .register(Registration {
+                    session: GuardSession {
+                        session_id: id,
+                        parent_session_id: None,
+                        mode: SessionMode::Managed,
+                        workspace: dir.path().to_owned(),
+                        capabilities: CapabilitySet(vec![
+                            Capability::new(CapabilityKind::NetEgress, &allowed, Mode::Allow),
+                            Capability::new(
+                                CapabilityKind::NetEgress,
+                                "approve.example:443",
+                                Mode::Approval,
+                            ),
+                        ]),
+                        harness: None,
+                    },
+                    remotes: Default::default(),
+                    spawn_approval: None,
+                    systemd_unit: None,
+                    isolation: None,
+                })
+                .unwrap();
+            let sock = dir.path().join(format!("egress{}.sock", private.len()));
+            let listener = UnixListener::bind(&sock).unwrap();
+            let server = tokio::spawn(serve(listener, guard.clone(), id));
+
+            // Not granted at all.
+            let (head, _) = connect_via(&sock, "example.com:443").await;
+            assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+            // Granted with approval: 403 carrying an approval id.
+            let (head, _) = connect_via(&sock, "approve.example:443").await;
+            assert!(
+                head.starts_with("HTTP/1.1 403")
+                    && head.to_ascii_lowercase().contains("x-cerynth-approval-id"),
+                "{head}"
+            );
+
+            let (head, mut s) = connect_via(&sock, &allowed).await;
+            if private.is_empty() {
+                // Granted, but loopback: refused (no rebinding into the host).
+                assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+            } else {
+                assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+                s.write_all(b"ping").await.unwrap();
+                let mut buf = [0u8; 4];
+                s.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                // Pausing the session closes the open tunnel.
+                guard.pause(id, None).await.unwrap();
+                let mut rest = Vec::new();
+                let n = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut rest))
+                    .await
+                    .expect("tunnel must close after pause")
+                    .unwrap_or(0);
+                assert_eq!(n, 0);
+                let (head, _) = connect_via(&sock, &allowed).await;
+                assert!(head.starts_with("HTTP/1.1 403"), "paused: {head}");
+            }
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn public_address_classification() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.1",
+            "172.16.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "224.0.0.1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
     #[test]
     fn rejects_unsafe_endpoint_configuration() {
         for url in [

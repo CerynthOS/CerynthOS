@@ -29,6 +29,9 @@ enum Cmd {
     VerifyAudit {
         #[arg(default_value = "/var/lib/cerynth/guard/audit.jsonl")]
         path: PathBuf,
+        /// External checkpoint sink (`audit_checkpoint_sink`) to check against.
+        #[arg(long)]
+        sink: Option<PathBuf>,
     },
     /// Run the local Guard service.
     Serve {
@@ -45,7 +48,7 @@ fn main() -> ExitCode {
                 Ok((cfg, guard)) => {
                     println!("ok: {}", path.display());
                     println!("  policy:       {}", guard.cfg.policy_source);
-                    println!("  credentials:  {}", guard.vault.names().count());
+                    println!("  credentials:  {}", guard.vault.names().len());
                     println!("  audit log:    {}", guard.audit_path().display());
                     println!("  approval ttl: {}s", cfg.approval_ttl_secs);
                     ExitCode::SUCCESS
@@ -56,16 +59,18 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Cmd::VerifyAudit { path } => match cerynth_security::audit::verify(&path) {
-            Ok(v) => {
-                println!("ok: {} records, last hash {}", v.records, v.last_hash);
-                ExitCode::SUCCESS
+        Cmd::VerifyAudit { path, sink } => {
+            match cerynth_security::audit::verify_with_sink(&path, sink.as_deref()) {
+                Ok(v) => {
+                    println!("ok: {} records, last hash {}", v.records, v.last_hash);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("BROKEN: {e}");
+                    ExitCode::from(1)
+                }
             }
-            Err(e) => {
-                eprintln!("BROKEN: {e}");
-                ExitCode::from(1)
-            }
-        },
+        }
         Cmd::Serve { path } => {
             let result = GuardConfig::load(&path)
                 .and_then(|cfg| cfg.build())

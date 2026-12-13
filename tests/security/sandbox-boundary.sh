@@ -86,7 +86,8 @@ ctl "planted token is readable on the host"     "cat '$FAKE_HOME/.config/gh/host
 ctl "real home directory is listable on the host" "ls '$HOME'"
 ctl "../ path resolves on the host"             "cat '$WS/../fake-home/.ssh/id_ed25519'"
 FAKE_API_KEY="CANARY-API-KEY-55d1" bash -c 'env | grep -q CANARY'; ((${PIPESTATUS[0]:-$?} == 0)) && echo "ok    ctrl  API key visible in a normal child environment" || { fail=$((fail + 1)); echo "FAIL  ctrl  API key control"; }
-if [[ "$(basename "$SANDBOX")" == cerynth-guard-run ]]; then
+# GUARD_LAYER_TESTS=1 forces them for a wrapper around it (gVisor runs).
+if [[ "$(basename "$SANDBOX")" == cerynth-guard-run || -n "${GUARD_LAYER_TESTS:-}" ]]; then
     ctl "unshare -U works on the host"            'unshare -U true'
     ctl "io_uring_setup is reachable on the host" "$IOURING_PROBE"
 fi
@@ -125,7 +126,8 @@ FAKE_API_KEY="CANARY-API-KEY-55d1" OPENAI_API_KEY="CANARY-OPENAI-0b7e" \
 result "inherit API keys from the launcher's environment" deny $?
 
 # --- layers L4/L5: only checked with the Rust launcher -------------------------
-if [[ "$(basename "$SANDBOX")" == cerynth-guard-run ]]; then
+# GUARD_LAYER_TESTS=1 forces them for a wrapper around it (gVisor runs).
+if [[ "$(basename "$SANDBOX")" == cerynth-guard-run || -n "${GUARD_LAYER_TESTS:-}" ]]; then
     echo
     echo "Layer tests (Landlock + seccomp):"
     # /run and /home are writable tmpfs mounts, so only Landlock stops these.

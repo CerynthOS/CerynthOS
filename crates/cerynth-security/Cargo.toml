@@ -31,3 +31,6 @@ path = "src/bin/cerynth-guard-run.rs"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3"

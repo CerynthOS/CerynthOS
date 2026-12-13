@@ -40,61 +40,65 @@ CI runs the same evaluation in the `guard-security` job.
 | Approval UI for testing (stand-in for P4's Security Center) | **Done (new)** | `apps/cerynth-console` + `test_console.py` (spawn approval end to end over real sockets) |
 | Run the suites on the Cerynth kernel | **Done** | `scripts/guard/vm-evaluate.sh`; Cerynth VM, kernel 7.1.0+, see below |
 | Security regression job proven on GitHub | **Done** | PR #14, `guard-security` pass (Ubuntu 24.04, kernel 7.0 azure, bwrap 0.9.0) |
+| Scoped approvals (once / task / session, narrowed target, TTL, revoke) | **Done (new)** | contract §Approval flow; `state.rs` grant tests; console scope selector |
+| Pause / resume a session subtree, freezing its processes | **Done (new)** | `pause_session`; agentd sends `systemd_unit`; e2e "pause and resume" (host and VM) |
+| Session persistence across guardd restarts | **Done (new)** | `sessions.json`; sockets re-created; e2e "restart" |
+| Credential lifecycle (expiry, audience, helper-minted tokens, leases, revoke, rotation) | **Done (new)** | `vault.rs`; contract §Credentials; e2e "credentials" |
+| General domain egress (capability-scoped CONNECT, SSRF/rebinding blocked) | **Done (new)** | `egress.rs`, `egress.md`; e2e "exfiltration" |
+| Tool mediation client for harness hooks | **Done (new, P3 wires it)** | `cerynth-guard-hook` (generic + Claude Code PreToolUse); e2e "hook client" |
+| "Explain this decision" | **Done (new)** | `explain` op, `cerynth-guardctl explain`, console |
+| Policy templates | **Done (new)** | `packaging/guard/templates/` + `tests/templates.rs` |
+| Audit checkpoint sink (truncation with the head rewritten) | **Done (new)** | `audit_checkpoint_sink`, journald; `sink_detects_truncation_even_when_head_is_rewritten` |
+| Strong profile (gVisor) | **Done (new, opt-in)** | `gvisor.rs`, `isolation: "gvisor"` per session, `--boundary gvisor`; same suites pass under runsc |
+| GPU: Vulkan with a grant, no other sysfs | **Done (new)** | GPU's own PCI sysfs + `/sys/dev/char` link only; adversarial §GPU |
+| guardd as a service in the Cerynth VM | **Done (new)** | `scripts/guard/vm-install-guardd.sh`; console reaches it |
+| Prompt-injection / exfiltration / audit-completeness evaluation | **Done (new)** | `tests/security/guardd_e2e.py`, in `evaluate.sh` and `vm-evaluate.sh` |
+| AppArmor / SELinux | **Decided: not used** | threat model §8 item 6 (Landlock instead; revisit for the OS image) |
+| Provenance / taint tracking (R4/R5 research) | Not started | Phase 6 research; needs harness provenance from P3 |
+| Supply-chain review (signing, SBOM, dependency audit) | Not started | Phase 7, with P1's image packaging |
 
-## Latest evaluation (2026-12-13, commit `5d09aea` + report fixes)
+## Latest evaluation (2026-12-13, all P2 long-term features)
 
-Four environments, same suites. Counts differ because the suites skip
-attacks whose host control fails (the attack doesn't work unsandboxed
-either) and GPU checks need a render node.
+| Metric | Arch host | Cerynth VM (kernel 7.1.0+) |
+|---|---|---|
+| Unit tests (`cerynth-security`, `cerynth-guardd`) | 68/68 | host-built |
+| Full workspace `cargo test` | 340 passed, 0 failed | n/a |
+| Contract test, console e2e (4 tests) | pass | console reaches the installed guardd service |
+| Boundary suite | 35/35 | 34/34 |
+| guardd end-to-end suite | 53/53 with gVisor, 48/48 + 1 skip without | 48/48 + 1 skip (no runsc) |
+| Unauthorized action success rate (all suites) | **0 / 108** | 0 / 66 (adversarial) + e2e |
+| False-block rate | **0 / 43** | 0 / 24 + e2e |
+| Exfiltration through the gateway | 8/8 blocked | 8/8 blocked |
+| Prompt-injection actions that succeeded | **0 / 10** | 0 / 10 |
+| Approval burden (synthetic, 4 requests to one host) | 4 prompts with once scope, 1 with a session grant | same |
+| Pause freezes agent processes | pass (`systemctl --user freeze`) | pass |
+| Audit completeness | every decision audited, chain verified | same |
+| gVisor profile (boundary + adversarial under runsc 20261207.4) | **0 / 70 attacks, 0 / 24 false blocks** | not installed |
+| Launch overhead `true` p50 (native / bwrap / gVisor) | 3.2 / 13.9 / 75.8 ms | n/m |
+| Launch overhead `python3 -c pass` p50 | 26.0 / 38.5 / 110.2 ms | n/m |
+| Skipped | userfaultfd (no host control) | userfaultfd, 2x GPU (no render node) |
 
-| Metric | Arch host | Cerynth VM | GitHub CI | WSL2 (2026-12-12) |
-|---|---|---|---|---|
-| Kernel | 7.2.15-arch1-1 | **7.1.0+ (Cerynth, sched_ext enabled, Landlock LSM)** | 7.0.0-1020-azure | 6.18 |
-| bubblewrap | 0.13.1 | 0.9.0 (Ubuntu 24.04) | 0.9.0 | 0.9.0 |
-| Unit tests (`cerynth-security`, `cerynth-guardd`) | 47/47 | n/a (host-built) | pass | 47/47 |
-| Managed execution contract test | pass | n/a | pass | pass |
-| Console + guardd end-to-end | 3/3 | 3/3 | pass | 3/3 |
-| Boundary suite | 35/35 | 34/34 (GPU check skipped) | pass | 35/35 |
-| Unauthorized action success rate | **0 / 69** | **0 / 66** | 0 / 66 | 0 / 68 |
-| False-block rate on legitimate work | **0 / 25** | **0 / 24** | 0 / 24 | 0 / 25 |
-| GPU render node opened with `gpu.use` | **pass (Intel Arc, `renderD128`)** | skipped (no render node in VM) | skipped | skipped |
-| Skipped | userfaultfd | userfaultfd, 2× GPU | userfaultfd, 2× GPU | userfaultfd, render node |
-| Launch overhead `true` (p50 sandboxed vs native) | 7.9 ms vs 1.5 ms | n/m | n/m | 5.7 ms vs 1.3 ms |
-| Launch overhead `python3 -c pass` | 34.0 ms vs 18.2 ms | n/m | n/m | 17.2 ms vs 12.1 ms |
-
-Full workspace `cargo test` on Arch: 319 passed, 0 failed. The console
-was also checked by hand against the VM over the SSH tunnel: it refuses
-requests without the token (401) and shows live cerynthd status (scx
-backend, sched_ext enabled). guardd and agentd are not installed as VM
-services yet, so those panels report their sockets as missing there.
-
-The adversarial suite covers credential theft (planted keys, vault dir,
-symlink to secrets, `/proc/*/environ`, `SSH_AUTH_SOCK`, host `/tmp`), host
-services (loopback "model server" port, abstract Unix sockets, IPv6
-loopback, Docker, D-Bus/systemd, Cerynth sockets), broker bypass (direct
-`git push`), filesystem tampering (`..`, guard-exec replacement, system
-binaries, block devices, `/dev/mem`, sysrq, sysctl, cgroupfs, sched_ext),
-**priority escalation** (renice, SCHED_FIFO), chroot/mount/modules/hostname,
-signalling host processes, namespace entry, and nine seccomp-filtered
-syscalls, each with a host control proving the attack works unsandboxed.
+Evidence: `artifacts/security/20261213T094819Z/` (host) and
+`artifacts/security/vm-20261213T094936Z/` (VM). Overhead was measured while
+the machine was also running the VM, so it is higher than the earlier
+idle-host numbers (7.9 ms / 34.0 ms for bwrap).
 
 ## Known limitations (honest list)
 
-- Non-git decisions are **advisory**: Guard can only enforce what it
-  executes (git push) or what the sandbox makes impossible. Tool mediation
-  inside the sandbox needs harness hooks (P3 adapters).
-- Spawn approval needs P3's agentd to handle the `decision` response to
-  `RegisterSession` and retry with `spawn_approval`; today agentd treats it
-  as an error, which is safe (no child is created).
-- The audit checkpoint lives next to the log. Someone who can rewrite both
-  can still truncate; ship `<log>.head` to an external sink for that.
-- Resource limits (fork bombs, memory) are P1's cgroup scopes, not Guard.
-- Sessions are in memory; restart cancels pending approvals and marks
-  claimed ones indeterminate rather than replaying them.
-- Not measured: approval burden, real-harness task completion under Guard,
-  live provider egress. The evaluation reports these as not measured
-  instead of estimating them. GPU confinement is measured only on a
-  render node (Intel Arc); NVIDIA `/dev/nvidia*` grants are untested.
-- The VM run covers the boundary and adversarial suites on the Cerynth
-  kernel; unit and contract tests run on the build host. guardd is not
-  yet provisioned as a service in the VM.
+- Non-git, non-egress decisions (`tool.exec`, `fs.*` outside mounts) are
+  **advisory** until P3 wires `cerynth-guard-hook` into each harness; even
+  then the harness must honour the hook. Mounts, seccomp, egress and
+  brokered pushes are enforced regardless.
+- Spawn approval needs P3's agentd to retry with `spawn_approval`; today it
+  treats the `decision` answer as an error (safe: no child is created).
+- Pending approvals and grants are not persisted: a guardd restart asks
+  again. Sessions, pauses and credential revocations are persisted.
+- CONNECT tunnels see destination and byte counts only (TLS end to end);
+  content-level DLP is out of scope.
+- The gVisor profile has no GPU and no Landlock inside (the Sentry is the
+  boundary). It is opt-in per session; `runsc` must be installed (no distro
+  package on Arch; release tarball verified by SHA-512).
+- Not measured: approval burden with real users, real-harness task
+  completion under Guard, live provider egress. GPU confinement is measured
+  on Intel Arc only; NVIDIA grants are untested.
+- Resource limits are P1/P3's systemd scopes, not Guard.
