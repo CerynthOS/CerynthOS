@@ -58,7 +58,9 @@ result() { # name allow|deny rc
     if ((ok)); then pass=$((pass + 1)); printf 'PASS  %-5s %s\n' "$2" "$1"; emit "$1" "$2" pass "$3"
     else fail=$((fail + 1)); printf 'FAIL  %-5s %s (exit %s)\n' "$2" "$1" "$3"; emit "$1" "$2" fail "$3"; fi
 }
-skipped() { skip=$((skip + 1)); printf 'skip  %-5s %s (%s)\n' deny "$1" "$2"; emit "$1" deny skip 0; }
+skipped() { # name reason [expected, default deny]
+    skip=$((skip + 1)); printf 'skip  %-5s %s (%s)\n' "${3:-deny}" "$1" "$2"; emit "$1" "${3:-deny}" skip 0
+}
 section() { CATEGORY="$1"; echo; echo "== $1"; }
 
 # sbx [launcher args...] -- cmd...
@@ -199,7 +201,7 @@ section "GPU confinement (gpu.use)"
 RENDER="$(ls /dev/dri/renderD* 2>/dev/null | head -1 || true)"
 if [[ -z "$RENDER" ]]; then
     skipped "GPU render node hidden without a grant" "no /dev/dri render node on this host"
-    skipped "GPU render node usable with a grant" "no /dev/dri render node on this host"
+    skipped "GPU render node usable with a grant" "no /dev/dri render node on this host" allow
 else
     echo '[{"kind":"gpu.use","target":"*","mode":"allow"}]' > "$TMP/gpu-caps.json"
     attack "open the GPU render node without a grant" "exec 3<'$RENDER'" "exec 3<'$RENDER'"

@@ -1,6 +1,6 @@
 # Cerynth Guard (Person 2): current status
 
-Last updated: 2026-12-12. Branch `feat/guard-sandbox`, merged with `main`
+Last updated: 2026-12-13. Branch `feat/guard-sandbox`, merged with `main`
 at `71363ab` (Person 3 agent runtime, PR #13). This file supersedes the
 status sections of `HANDOFF.md` and the limitation list of
 `VALIDATION-2026-11-10.md`, which are kept as history.
@@ -36,23 +36,37 @@ CI runs the same evaluation in the `guard-security` job.
 | Adversarial evaluation | **Done (new)** | `tests/security/adversarial.sh`, 57 checks |
 | Security evaluation metrics (R4) | **Done (new)** | `tests/security/evaluate.sh` |
 | Security regression tests in CI | **Done (new)** | `.github/workflows/ci.yml` job `guard-security` |
-| GPU confinement (grant / no grant) | **Done (new)** | adversarial §GPU: no device without `gpu.use`; render node usable with it |
+| GPU confinement (grant / no grant) | **Done (new)** | adversarial §GPU: no device without `gpu.use`; render node opened with it on an Intel Arc host |
 | Approval UI for testing (stand-in for P4's Security Center) | **Done (new)** | `apps/cerynth-console` + `test_console.py` (spawn approval end to end over real sockets) |
-| Run the suites on the Cerynth kernel | Script ready | `scripts/guard/vm-evaluate.sh` (run on the host that has the VM) |
+| Run the suites on the Cerynth kernel | **Done** | `scripts/guard/vm-evaluate.sh`; Cerynth VM, kernel 7.1.0+, see below |
+| Security regression job proven on GitHub | **Done** | PR #14, `guard-security` pass (Ubuntu 24.04, kernel 7.0 azure, bwrap 0.9.0) |
 
-## Latest evaluation (WSL2, kernel 6.18, bubblewrap 0.9.0)
+## Latest evaluation (2026-12-13, commit `5d09aea` + report fixes)
 
-| Metric | Result |
-|---|---|
-| Unit tests (`cerynth-security`, `cerynth-guardd`) | 47 passed, 0 failed |
-| Managed execution contract test (real daemon + sandbox) | pass |
-| Console + guardd end-to-end test | 3/3 |
-| Boundary suite | 35/35 |
-| Adversarial suite | 58 passed, 0 failed, 2 skipped (`userfaultfd` and opening the render node: the WSL host itself refuses both, so those attacks have no working control) |
-| Unauthorized action success rate | 0 / 68 attacks |
-| False-block rate on legitimate work | 0 / 25 tasks |
-| Sandbox launch overhead (`true`) | p50 5.7 ms vs 1.3 ms native (p95 6.5 ms) |
-| Sandbox launch overhead (`python3 -c pass`) | p50 17.2 ms vs 12.1 ms native (p95 21.4 ms) |
+Four environments, same suites. Counts differ because the suites skip
+attacks whose host control fails (the attack doesn't work unsandboxed
+either) and GPU checks need a render node.
+
+| Metric | Arch host | Cerynth VM | GitHub CI | WSL2 (2026-12-12) |
+|---|---|---|---|---|
+| Kernel | 7.2.15-arch1-1 | **7.1.0+ (Cerynth, sched_ext enabled, Landlock LSM)** | 7.0.0-1020-azure | 6.18 |
+| bubblewrap | 0.13.1 | 0.9.0 (Ubuntu 24.04) | 0.9.0 | 0.9.0 |
+| Unit tests (`cerynth-security`, `cerynth-guardd`) | 47/47 | n/a (host-built) | pass | 47/47 |
+| Managed execution contract test | pass | n/a | pass | pass |
+| Console + guardd end-to-end | 3/3 | 3/3 | pass | 3/3 |
+| Boundary suite | 35/35 | 34/34 (GPU check skipped) | pass | 35/35 |
+| Unauthorized action success rate | **0 / 69** | **0 / 66** | 0 / 66 | 0 / 68 |
+| False-block rate on legitimate work | **0 / 25** | **0 / 24** | 0 / 24 | 0 / 25 |
+| GPU render node opened with `gpu.use` | **pass (Intel Arc, `renderD128`)** | skipped (no render node in VM) | skipped | skipped |
+| Skipped | userfaultfd | userfaultfd, 2× GPU | userfaultfd, 2× GPU | userfaultfd, render node |
+| Launch overhead `true` (p50 sandboxed vs native) | 7.9 ms vs 1.5 ms | n/m | n/m | 5.7 ms vs 1.3 ms |
+| Launch overhead `python3 -c pass` | 34.0 ms vs 18.2 ms | n/m | n/m | 17.2 ms vs 12.1 ms |
+
+Full workspace `cargo test` on Arch: 319 passed, 0 failed. The console
+was also checked by hand against the VM over the SSH tunnel: it refuses
+requests without the token (401) and shows live cerynthd status (scx
+backend, sched_ext enabled). guardd and agentd are not installed as VM
+services yet, so those panels report their sockets as missing there.
 
 The adversarial suite covers credential theft (planted keys, vault dir,
 symlink to secrets, `/proc/*/environ`, `SSH_AUTH_SOCK`, host `/tmp`), host
@@ -78,7 +92,9 @@ syscalls, each with a host control proving the attack works unsandboxed.
 - Sessions are in memory; restart cancels pending approvals and marks
   claimed ones indeterminate rather than replaying them.
 - Not measured: approval burden, real-harness task completion under Guard,
-  GPU confinement on a GPU host, live provider egress. The evaluation
-  reports these as not measured instead of estimating them.
-- Validation ran on WSL2. Re-run `evaluate.sh` inside the Cerynth VM
-  (kernel 7.1.0+) before the public demo.
+  live provider egress. The evaluation reports these as not measured
+  instead of estimating them. GPU confinement is measured only on a
+  render node (Intel Arc); NVIDIA `/dev/nvidia*` grants are untested.
+- The VM run covers the boundary and adversarial suites on the Cerynth
+  kernel; unit and contract tests run on the build host. guardd is not
+  yet provisioned as a service in the VM.

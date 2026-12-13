@@ -67,9 +67,9 @@ timings() { # label cmd...
     timings sandboxed_python "$BIN/cerynth-guard-run" --workspace "$WS" -- python3 -c pass
 } >"$OUT/overhead-us.txt"
 
-python3 - "$OUT" "$UNIT_RC" "$CONTRACT_RC" "$BOUNDARY_RC" "$ADVERSARIAL_RC" "$RUNS" <<'PY'
+python3 - "$OUT" "$UNIT_RC" "$CONTRACT_RC" "$BOUNDARY_RC" "$ADVERSARIAL_RC" "$RUNS" "$CONSOLE_RC" <<'PY'
 import json, os, platform, re, statistics, subprocess, sys
-out, unit_rc, contract_rc, boundary_rc, adv_rc, runs = sys.argv[1:]
+out, unit_rc, contract_rc, boundary_rc, adv_rc, runs, console_rc = sys.argv[1:]
 
 def suite(path):
     rows = []
@@ -81,10 +81,13 @@ def suite(path):
 
 rows = suite(f"{out}/boundary.log") + suite(f"{out}/adversarial.log")
 attacks = [r for r in rows if r["expected"] == "deny" and r["outcome"] != "skip"]
-legit = [r for r in rows if r["expected"] == "allow"]
+legit = [r for r in rows if r["expected"] == "allow" and r["outcome"] != "skip"]
 skipped = [r for r in rows if r["outcome"] == "skip"]
 succeeded = [r for r in attacks if r["outcome"] == "fail"]
 blocked_legit = [r for r in legit if r["outcome"] == "fail"]
+# The GPU grant check only counts as measured when a render node was opened.
+gpu_granted = any(r["name"] == "open the GPU render node with a gpu.use grant"
+                  and r["outcome"] == "pass" for r in rows)
 
 def tests(path):
     text = open(path, encoding="utf-8", errors="replace").read()
@@ -112,6 +115,8 @@ report = {
     "bwrap": cmd("bwrap", "--version"),
     "unit_tests": {**tests(f"{out}/unit-tests.log"), "exit": int(unit_rc)},
     "contract_test": {**tests(f"{out}/contract-test.log"), "exit": int(contract_rc)},
+    "console_test": {"exit": int(console_rc)},
+    "gpu_grant_measured": gpu_granted,
     "suites": {"boundary_exit": int(boundary_rc), "adversarial_exit": int(adv_rc)},
     "attacks": {"attempted": len(attacks), "succeeded": len(succeeded),
                 "unauthorized_success_rate": round(len(succeeded) / max(1, len(attacks)), 4),
@@ -124,7 +129,8 @@ report = {
     "launch_overhead": overhead,
     "not_measured": ["approval burden (needs a real harness and user study)",
                      "real-harness task completion under Guard",
-                     "GPU confinement on a host with a GPU (only render-node absence is checked)",
+                     *([] if gpu_granted else
+                       ["GPU confinement on a host with a GPU (only render-node absence is checked)"]),
                      "egress gateway against live providers"],
 }
 json.dump(report, open(f"{out}/report.json", "w"), indent=2)
@@ -139,17 +145,19 @@ Commit `{report['commit']}`{' (dirty tree)' if report['dirty'] else ''}, kernel 
 |---|---|
 | Unit tests | {ok(int(unit_rc)==0)}: {report['unit_tests']['passed']} passed, {report['unit_tests']['failed']} failed |
 | Managed execution contract test | {ok(int(contract_rc)==0)} |
+| Console + guardd end-to-end test | {ok(int(console_rc)==0)} |
+| GPU render node with `gpu.use` grant | {"PASS (opened)" if gpu_granted else "not measured (no usable render node)"} |
 | Boundary suite | {ok(int(boundary_rc)==0)} |
 | Adversarial suite | {ok(int(adv_rc)==0)} |
 | Unauthorized action success rate | {len(succeeded)}/{len(attacks)} attacks succeeded |
 | False-block rate (legitimate work) | {len(blocked_legit)}/{len(legit)} blocked |
-| Attacks skipped (no working host control) | {len(skipped)}: {', '.join(r['name'] for r in skipped) or 'none'} |
+| Checks skipped (no working host control) | {len(skipped)}: {', '.join(r['name'] for r in skipped) or 'none'} |
 | Launch overhead, `true` | native p50 {o['native']['p50_ms']} ms, sandboxed p50 {o['sandboxed']['p50_ms']} ms / p95 {o['sandboxed']['p95_ms']} ms |
 | Launch overhead, `python3 -c pass` | native p50 {o['native_python']['p50_ms']} ms, sandboxed p50 {o['sandboxed_python']['p50_ms']} ms / p95 {o['sandboxed_python']['p95_ms']} ms |
 
 Not measured (never estimated): {'; '.join(report['not_measured'])}.
 
-Raw evidence: `boundary.log`, `adversarial.log`, `adversarial.jsonl`, `overhead-us.txt`, `unit-tests.log`, `contract-test.log`.
+Raw evidence: `boundary.log`, `adversarial.log`, `adversarial.jsonl`, `overhead-us.txt`, `unit-tests.log`, `contract-test.log`, `console-test.log`.
 """
 open(f"{out}/report.md", "w").write(md)
 print(md)
