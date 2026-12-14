@@ -144,6 +144,14 @@ impl ExecutionRecord {
         self.transition(OperationState::Interrupted)
     }
 
+    /// Cancel the execution.
+    ///
+    /// # Errors
+    /// Returns an error when the state transition is illegal.
+    pub fn cancel(&mut self) -> Result<(), LifecycleError> {
+        self.transition(OperationState::Cancelled)
+    }
+
     /// Mark as resumable after diagnostics confirm it is safe to resume.
     ///
     /// # Errors

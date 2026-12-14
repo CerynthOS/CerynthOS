@@ -188,6 +188,20 @@ impl Executor {
         Ok(())
     }
 
+    /// Cancel an operation.
+    ///
+    /// # Errors
+    /// Returns an error when validation, state lookup or underlying I/O prevents the requested operation.
+    pub fn cancel(&mut self, instance_id: Uuid) -> Result<(), ExecutorError> {
+        let record = self
+            .store
+            .get_mut(instance_id)
+            .ok_or(ExecutorError::NotFound(instance_id))?;
+        record.cancel().map_err(ExecutorError::Lifecycle)?;
+        self.persist()?;
+        Ok(())
+    }
+
     /// Resume an interrupted operation with a handler.
     ///
     /// # Errors
