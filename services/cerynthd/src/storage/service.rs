@@ -51,9 +51,8 @@ impl StorageService {
     pub fn new(root: PathBuf, permitted_roots: Vec<PathBuf>) -> Result<Self> {
         let uid = nix::unistd::Uid::current().as_raw();
         let discovery = WorktreeDiscovery::new(permitted_roots.clone())?;
-        let validator = WorktreeValidator::new(
-            permitted_roots.into_iter().map(|p| (p, uid)).collect(),
-        )?;
+        let validator =
+            WorktreeValidator::new(permitted_roots.into_iter().map(|p| (p, uid)).collect())?;
         Ok(Self {
             root,
             discovery,
@@ -99,12 +98,19 @@ impl StorageService {
         self.ensure_initialized(subtree_bytes_max.max(16 * 1024 * 1024))?;
         let mut volumes = self.volumes()?;
 
-        let mut record = if let Some(existing) = volumes.find_by_worktree(&worktree.resolved_path)? {
-            existing
-        } else {
-            let id = stable_volume_id(&worktree.resolved_path);
-            volumes.create_volume(id, &worktree, image_bytes, subtree_bytes_max, persistence_enabled)?
-        };
+        let mut record =
+            if let Some(existing) = volumes.find_by_worktree(&worktree.resolved_path)? {
+                existing
+            } else {
+                let id = stable_volume_id(&worktree.resolved_path);
+                volumes.create_volume(
+                    id,
+                    &worktree,
+                    image_bytes,
+                    subtree_bytes_max,
+                    persistence_enabled,
+                )?
+            };
 
         let mounts = self.mounts();
         let mount_path = mounts.mount_path(&record.volume_id);
