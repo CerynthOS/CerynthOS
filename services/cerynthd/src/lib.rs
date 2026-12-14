@@ -1,7 +1,14 @@
-//! Experimental owner-side platform APIs. No new privileged IPC is exposed.
+//! Cerynth daemon library modules.
 //!
-//! Callers own the execution boundary and authorization; agents must not be
-//! given direct access to these administrative primitives.
+//! Includes scheduler backend/IPC handlers and experimental owner-side platform APIs
+//! (storage, resources, operations). No new privileged IPC is exposed by the platform
+//! modules; callers own execution boundaries and authorization.
+pub mod backend;
+pub mod backends;
+pub mod handlers;
 pub mod operations;
+pub mod paths;
 pub mod resources;
+pub mod server;
+pub mod state;
 pub mod storage;

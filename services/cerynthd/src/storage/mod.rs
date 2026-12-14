@@ -18,11 +18,13 @@
 )]
 
 pub mod mount;
+pub mod service;
 pub mod validation;
 pub mod volume;
 pub mod worktree;
 
 pub use mount::{MountManager, MountState};
+pub use service::{MapResult, StorageService};
 pub use validation::{PermittedRoot, WorktreeValidator};
-pub use volume::{VolumeManager, VolumeRecord};
+pub use volume::{VolumeManager, VolumeRecord, VolumeStatus};
 pub use worktree::{DiscoveredWorktree, WorktreeDiscovery};
