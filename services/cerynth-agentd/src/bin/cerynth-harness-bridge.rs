@@ -99,7 +99,14 @@ async fn acp(program: &PathBuf, prompt: &str) -> Result<()> {
         .args(["acp", "--pure"])
         // OpenCode ACP may also open an internal HTTP listener. Protect it as
         // well; the stdio peer never needs to see this ephemeral credential.
-        .env("OPENCODE_SERVER_PASSWORD", format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()))
+        .env(
+            "OPENCODE_SERVER_PASSWORD",
+            format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            ),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
