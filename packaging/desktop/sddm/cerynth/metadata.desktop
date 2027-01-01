@@ -1,0 +1,12 @@
+[SddmGreeterTheme]
+Name=Cerynth
+Description=CerynthOS sign-in: night terrain, one account at a time
+Author=CerynthOS
+License=MIT, fonts OFL-1.1
+Type=sddm-theme
+Version=0.1
+MainScript=Main.qml
+ConfigFile=theme.conf
+QtVersion=6
+Theme-Id=cerynth
+Theme-API=2.0

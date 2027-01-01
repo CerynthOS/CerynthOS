@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Start the Cerynth desktop as a full session from a display manager.
+#
+# The Cerynth shell is the compositor that hosts every application. A minimal
+# kiosk host owns the screen and input devices through logind, so no extra
+# privileges are needed: cage when installed, otherwise KWin. With
+# CERYNTH_DIRECT=1 the shell drives DRM/KMS itself (needs access to
+# /dev/input, for example membership of the input group).
+set -euo pipefail
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Cerynth:KDE
+export XDG_SESSION_DESKTOP=cerynth
+export QT_QUICK_CONTROLS_STYLE=Basic
+shell=${CERYNTH_SHELL:-cerynth-shell}
+
+run() {
+    if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]] && command -v dbus-run-session >/dev/null; then
+        exec dbus-run-session -- "$@"
+    fi
+    exec "$@"
+}
+
+if [[ ${CERYNTH_DIRECT:-0} == 1 ]]; then
+    export QT_QPA_PLATFORM=eglfs QT_QPA_EGLFS_INTEGRATION=eglfs_kms QT_QPA_EGLFS_ALWAYS_SET_MODE=1
+    run "$shell" --fullscreen "$@"
+elif command -v cage >/dev/null; then
+    run cage -d -s -- "$shell" --fullscreen "$@"
+elif command -v kwin_wayland >/dev/null; then
+    run kwin_wayland --no-lockscreen --no-global-shortcuts --exit-with-session "$shell --fullscreen"
+else
+    echo "cerynth-session: install cage (or KWin) to start the Cerynth desktop" >&2
+    exit 1
+fi
