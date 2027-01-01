@@ -84,6 +84,7 @@ pub struct ScxBackend {
 }
 
 impl ScxBackend {
+    #[must_use]
     pub fn new(scheduler_binary: PathBuf, profile: Profile) -> Self {
         Self {
             scheduler_binary,
@@ -95,11 +96,13 @@ impl ScxBackend {
         }
     }
 
+    #[must_use]
     pub fn with_adaptation(mut self, adaptation_enabled: bool) -> Self {
         self.adaptation_enabled = adaptation_enabled;
         self
     }
 
+    #[must_use]
     pub fn with_adaptation_mode(mut self, adaptation_mode: AdaptationMode) -> Self {
         self.adaptation_mode = adaptation_mode;
         self

@@ -14,6 +14,11 @@ fn socket_path() -> std::path::PathBuf {
     std::path::PathBuf::from(cerynth_ipc::socket_path())
 }
 
+/// Bind the control socket and serve clients until shutdown.
+///
+/// # Errors
+///
+/// Returns an error if the socket cannot be bound or configured.
 pub async fn start_server(backend: SharedBackend, auto_start: bool) -> std::io::Result<()> {
     let socket_path = socket_path();
     let socket = socket_path.as_path();

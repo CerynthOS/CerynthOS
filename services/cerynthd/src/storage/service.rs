@@ -48,6 +48,10 @@ pub struct StorageService {
 
 impl StorageService {
     /// Create a service rooted at `root` and permitting worktrees under `permitted_roots`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the permitted roots cannot be resolved.
     pub fn new(root: PathBuf, permitted_roots: Vec<PathBuf>) -> Result<Self> {
         let uid = nix::unistd::Uid::current().as_raw();
         let discovery = WorktreeDiscovery::new(permitted_roots.clone())?;
@@ -61,6 +65,10 @@ impl StorageService {
     }
 
     /// Initialize the volume authority if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the volume journal cannot be read or created.
     pub fn ensure_initialized(&self, capacity_bytes: u64) -> Result<()> {
         let journal = self.root.join("volumes.json");
         if journal.exists() {
@@ -80,6 +88,10 @@ impl StorageService {
     }
 
     /// Validate and discover a worktree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path is not a permitted, valid worktree.
     pub fn discover_worktree(&self, path: &Path) -> Result<DiscoveredWorktree> {
         let discovered = self.discovery.discover(path)?;
         self.validator.validate_path(&discovered.resolved_path)?;
@@ -87,6 +99,10 @@ impl StorageService {
     }
 
     /// Map a worktree to a managed volume. Creates the volume if missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worktree is invalid or the volume cannot be created or mounted.
     pub fn map_worktree(
         &self,
         worktree_path: &Path,
@@ -164,6 +180,10 @@ impl StorageService {
     }
 
     /// Unmount a mapped worktree volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the worktree is invalid, has no volume, or cannot be unmounted.
     pub fn unmount_worktree(&self, worktree_path: &Path) -> Result<VolumeRecord> {
         let worktree = self.discover_worktree(worktree_path)?;
         let mut volumes = self.volumes()?;
@@ -182,6 +202,10 @@ impl StorageService {
     }
 
     /// Unmount and remove a volume mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if unmounting fails or the mapping cannot be removed.
     pub fn remove_worktree(&self, worktree_path: &Path) -> Result<VolumeRecord> {
         let record = self.unmount_worktree(worktree_path)?;
         let mut volumes = self.volumes()?;
@@ -192,15 +216,19 @@ impl StorageService {
     }
 
     /// Recover stale mounts after interruption.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if stale mounts cannot be scanned.
     pub fn recover(&self) -> Result<Vec<Uuid>> {
         let mounts = self.mounts();
         let recovered = mounts.recover_stale_mounts()?;
         if let Ok(mut volumes) = self.volumes() {
             for id in &recovered {
-                if let Ok(record) = volumes.get_volume(*id) {
-                    if record.status == VolumeStatus::Mounted {
-                        let _ = volumes.mark_unmounted(*id);
-                    }
+                if let Ok(record) = volumes.get_volume(*id)
+                    && record.status == VolumeStatus::Mounted
+                {
+                    let _ = volumes.mark_unmounted(*id);
                 }
             }
         }
@@ -208,6 +236,10 @@ impl StorageService {
     }
 
     /// List known volume mappings.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the volume journal cannot be read.
     pub fn list(&self) -> Result<Vec<VolumeRecord>> {
         self.volumes()?.list_volumes()
     }
