@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Cerynth
+Comment=The CerynthOS agent desktop
+Exec=cerynth-session
+TryExec=cerynth-session
+DesktopNames=Cerynth;KDE
+Keywords=wayland;agents;

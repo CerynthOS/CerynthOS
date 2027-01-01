@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Cerynth desktop (in a window)
+GenericName=Agent desktop
+Comment=The full Cerynth desktop inside this one; apps started there open inside it
+Exec=cerynth-shell
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;
+Keywords=agent;desktop;compositor;guard;

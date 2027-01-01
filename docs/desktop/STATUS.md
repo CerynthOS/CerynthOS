@@ -2,12 +2,20 @@
 
 Updated 2027-01-01. Maps every Person 4 item in the master plan to code and evidence. "Done" means implemented and tested on real daemons where a daemon exists. It does not mean teammate review or user acceptance.
 
+## The Cerynth desktop environment (2027-01-01)
+
+`apps/cerynth-shell` is a full desktop environment, not a single app: a Qt Quick Wayland compositor that hosts real applications next to built-in agent apps, with a top bar, dock, launcher, window management (move, resize, snap, maximize, minimize, four workspaces, Alt+Tab), notifications, a Guard sheet, a lock screen with PAM, a login session (`cerynth-session`) and an SDDM sign-in theme. The background is a live contour map on which every agent stands. See `apps/cerynth-shell/README.md` and `docs/desktop/screenshots/`.
+
+Verified: Konsole and a Qt client ran inside the compositor with Cerynth title bars (offscreen, OpenGL through RHI); 15 demo screens on software and GPU rendering load without QML warnings; the shell runs against real agentd and guardd; the SDDM theme signs in against a stand-in for SDDM's objects. Not yet done on a real login: needs `qt6-wayland` (and `cage` or KWin) installed, then `packaging/desktop/install-system.sh`.
+
+The single-window observer (`apps/cerynth-observer`) stays as the light client and as the source of the service clients the shell reuses.
+
 ## Phase 4 deliverables (agent-native desktop alpha)
 
 | Deliverable | Status | Where |
 |---|---|---|
-| Customized Plasma/KWin environment | Done (defaults, not a custom shell) | `packaging/desktop`: launcher, menu entry with Meta+A, autostart, Cerynth colour scheme, `/etc/xdg/kdeglobals` and `ksplashrc`; `install-image.sh` stages them into P1's desktop overlay |
-| Agent Home | Done | Home page summary and New agent |
+| Customized desktop environment | Done: own compositor and shell | `apps/cerynth-shell` (session, dock, launcher, window management, lock, SDDM theme); Plasma colour scheme and defaults kept for Plasma users |
+| Agent Home | Done | The terrain with agent markers, and the Agents app |
 | Session list and detail view | Done | Home (Hansika), plus actions |
 | Integrated agent terminal | Done | Terminal page via agentd `output`/`input`; escape sequences are stripped, not emulated |
 | Approval Center | Done | Approvals page: full request, scope once/task/session, grants with revoke, pause/resume |
@@ -47,4 +55,4 @@ Updated 2027-01-01. Maps every Person 4 item in the master plan to code and evid
 
 - The terminal shows text only: no cursor addressing, colours or full-screen programs (vim, top). A VT emulator widget would be the next step.
 - Approvals need the person to read JSON arguments; there is no per-kind rendering (for example a diff preview for `fs.write`).
-- A Plasma look-and-feel package, custom panel layout and SDDM theme are not included; the image uses Breeze Dark with the Cerynth colours.
+- Shell: no XWayland, screen sharing, portals, multi-monitor layout or touch gestures yet; client windows have square bottom corners.
