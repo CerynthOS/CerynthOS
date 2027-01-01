@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Cerynth
+GenericName=Agent desktop
+Comment=Start, supervise, approve and stop managed agents
+Exec=cerynth-desktop
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=agent;approval;guard;session;terminal;
+StartupWMClass=cerynth-observer
+X-KDE-Shortcuts=Meta+A

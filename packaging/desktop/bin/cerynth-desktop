@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Start the Cerynth agent desktop with session control, and connect to Guard
+# when its private control socket exists. All authority stays in the daemons.
+set -euo pipefail
+binary=${CERYNTH_OBSERVER:-cerynth-observer}
+args=(--control)
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+for dir in "${CERYNTH_GUARD_DIR:-}" "$runtime/cerynth-guard" /run/cerynth-guard; do
+    if [[ -n $dir && -S $dir/guard.sock && -O $dir/guard.sock ]]; then
+        args+=(--guard-directory "$dir")
+        break
+    fi
+done
+exec "$binary" "${args[@]}" "$@"

@@ -1,6 +1,11 @@
-# Cerynth Observer
+# Cerynth agent desktop (Observer)
 
-Observer is the Person 4 Qt desktop client. It reads the local session, resource, GPU and inference services. By default the client only observes. A separate, explicitly configured Guard connection enables one-time decisions. The daemons retain ownership of authorization, policy, scheduling, enforcement and execution.
+Observer is the Person 4 Qt desktop client, shipped to users as **Cerynth**. It reads the local session, resource, GPU and inference services. By default the client only observes. Two explicit options add control:
+
+- `--control` lets the user start, stop and clean up managed sessions and use the agent terminal, all through agentd.
+- `--guard-directory` opens the Approval Center: pending requests, scoped decisions (once, task or session), standing grants with revoke, and pause/resume.
+
+The `cerynth-desktop` launcher in `packaging/desktop` turns on both. The daemons keep ownership of authorization, policy, scheduling, enforcement and execution. The client only asks, shows the daemon's answer, and never retries a decision or an input automatically.
 
 ## Build on Linux
 
@@ -50,6 +55,31 @@ For an offline check without a graphical display, run the following instead.
 QT_QPA_PLATFORM=offscreen "$build/cerynth-observer" --prototype --exit-after-ms 1100
 ~~~
 
+## Install on a Plasma desktop
+
+~~~sh
+packaging/desktop/install-user.sh            # build, install to ~/.local, menu entry, autostart
+packaging/desktop/install-user.sh --apply-theme --no-autostart
+~~~
+
+This installs `cerynth-observer` and the `cerynth-desktop` launcher to `~/.local/bin`. It also adds a **Cerynth** menu entry (global shortcut Meta+A), a login autostart entry and the Cerynth Plasma colour scheme. `cerynth-desktop` connects to Guard when `$XDG_RUNTIME_DIR/cerynth-guard/guard.sock` (the user service from `scripts/guard/install-user.sh`) or `/run/cerynth-guard/guard.sock` is owned by the user. For the OS image, `packaging/desktop/install-image.sh OVERLAY` stages the binary, launcher, menu and autostart entries, colour scheme and `/etc/xdg` Plasma defaults into P1's desktop overlay tree.
+
+## Pages and keys
+
+| Page | Key | What it does |
+|---|---|---|
+| Home | Ctrl+1 | Summary (active, awaiting approval, failed, paused), session list, details. With control: **New agent** (Ctrl+N), **Terminal** (Ctrl+T), **Stop** with confirmation (Ctrl+Shift+X), **Clean up** for ended sessions. With Guard: **Pause/Resume** (Ctrl+Shift+P) |
+| Timeline | Ctrl+2 | Per-session event timeline |
+| Models | Ctrl+3 | Installed local models, harness install and login state, inference queue, GPU devices and queued GPU requests |
+| Approvals | Ctrl+4 | Approval Center: action, exact target, full arguments, task, risk and expiry; Deny, Approve once, or approve for this task or session; standing grants with Revoke |
+| Agents | Ctrl+5 | Parent/child hierarchy |
+| Compare | Ctrl+6 | Side-by-side accounting for two sessions |
+| Terminal | Ctrl+7 | Live output of the selected session, a line input and Ctrl+C. Attached only while the page is shown |
+
+New agent starts either a command in a PTY (`generic_pty`, for example `bash -i`) or a harness (OpenCode, Hermes, Codex, Claude Code) with a model and a task. It also sets a CPU priority (background, normal or high: cgroup weight 50, 100 or 400), an optional memory limit (high watermark at 75 %), an optional CPU cap in percent of one CPU, and a time limit (default 60 minutes; agentd's own default is 5). agentd creates the session, applies the sandbox and budgets, and registers it with Guard. The dialog shows agentd's own error when it refuses. Commands use shell-style quoting without expansion. The program is resolved on PATH before it is sent.
+
+New approval requests (with Guard connected) and sessions that turn failed raise a desktop notification (`org.freedesktop.Notifications`), unless `--no-notifications` is given. Requests, grants and pause states refresh every 5 s.
+
 ## Walkthrough
 
 1. In Sessions, select Workspace review. Use Ctrl+R to toggle its simulated state. In live mode this shortcut refreshes the view.
@@ -66,7 +96,7 @@ The live client follows the daemon defaults. Explicit `--agent-directory` and `-
 
 Use `--select-session` for A and optionally `--compare-session` for B. The IDs must be distinct canonical session UUIDs. Use --help for all options. Treat snapshots as private even when labels have been filtered. Only use --capture, --snapshot-json and --frame-metrics with synthetic data in an owner-only directory. Each export requires --exit-after-ms and a fresh file path in a private directory on a filesystem supporting hard links. Existing paths, linked directories, preview exports and all Guard exports are rejected. Never supply credentials in command arguments.
 
-Only supply --guard-directory when intentionally reviewing pending requests on a trusted private Guard service. Inspect the action, target, session, risk and expiry. Cancel leaves the request unchanged. Approve once and Deny require confirmation. The adapter checks visible ownership, expiry, digest and the fresh pending record. Unsupported or incomplete previews cannot be approved. A lost response has an uncertain outcome. Check the authority before acting again. The app does not automatically resend a decision. A decision already submitted in this process stays unavailable even if Guard lists it again. The client stops accepting decisions after 4,096 submissions.
+Only supply --guard-directory when intentionally reviewing pending requests on a trusted private Guard service. Inspect the action, target, arguments, session, risk and expiry. Cancel leaves the request unchanged. Every Approve and Deny requires confirmation. A task or session approval creates a Guard grant for later requests of the same kind and target. Guard caps its lifetime and never widens it beyond the session's capabilities. Spawn requests and requests without a task cannot be approved for a task. The grant list shows each grant's use count and expiry, with Revoke. Pause withdraws the session's and its children's authority in Guard and freezes their processes when agentd supplied the systemd unit. The adapter checks visible ownership, expiry, digest and the fresh pending record. Unsupported or incomplete previews cannot be approved. A lost response has an uncertain outcome. Check the authority before acting again. The app does not automatically resend a decision. A decision already submitted in this process stays unavailable even if Guard lists it again. The client stops accepting decisions after 4,096 submissions.
 
 ## Architecture and data handling
 
@@ -77,7 +107,8 @@ Only supply --guard-directory when intentionally reviewing pending requests on a
 - schemas/event-v1.schema.json and schemas/telemetry-v1.schema.json describe the reduced event and per-session accounting records the UI consumes. Upstream payloads can include additional fields. Unrecognized fields stay outside the projection. Missing event source becomes unknown. Unsupported event versions, invalid identifiers and unsafe numeric values are dropped or marked incomplete. Diagnostic gap rows are local display markers outside the service schema.
 - Sequence cursors are per session. Each pass rotates through eight sessions and includes the selected session. Batches above 1,024 entries are rejected. The timeline retains 512 rows across sessions, orders a batch by sequence, suppresses duplicates and reports partial history. A denied event read removes that session’s history and cursor and marks the timeline partial. Cross-session order reflects collection order. Use the backend for complete audit history.
 - Comparison reads up to two eligible sessions sequentially in one refresh. It reports RAM in binary units, cumulative CPU time, task counts and requested budgets. Unsupported accounting versions and conflicting session IDs are rejected. Missing values stay unavailable. Ratios require a positive kernel maximum. Nested totals may overlap. GPU budgets describe cooperative allocation. They provide no proof of hardware isolation.
-- approvals.cpp reviews pending Guard v1alpha1 requests on a separate worker. The service owns the final decision. An eligible approval requires a supported action, a safe target and no hidden arguments. The client checks the returned decision against the request.
+- approvals.cpp reviews pending Guard v1alpha1 requests on a separate worker. The service owns the final decision. An eligible approval needs a supported action kind, a target without control or bidirectional-formatting characters (at most 512 characters), and arguments shown in full: compact JSON up to 2,000 characters, rendered as indented plain text. Larger or disguised requests can only be denied. The client checks the returned decision against the request. Grants and pause states are optional reads; an older Guard without them still lists requests.
+- controller.cpp sends create, start or harness_start, stop, cleanup, input and output to agentd on a worker. It shows the daemon's error text (bounded, control characters removed). It polls output in 32 KiB chunks from a per-session offset while the terminal page is shown, and strips terminal escape sequences, including ones split across chunks. It keeps the last 200 KiB. Input is sent once per request and never resent. Exports are refused while control is on.
 
 ## Verification
 
@@ -87,4 +118,4 @@ cargo build --workspace --locked
 bash apps/cerynth-observer/tests/verify.sh target/observer-check
 ~~~
 
-Set GUARDD to a compatible **test** daemon to include the Guard smoke. The runner reports a skip when omitted. The test-only approval-test binary is excluded by default. Use it only with the isolated fixtures. The runner starts temporary services and a loopback model fixture and renders with offscreen software Qt. See [VALIDATION.md](VALIDATION.md) for measured results, VM-specific reproduction and unresolved dependencies.
+The runner also runs `tests/test_control.py` (controller request shapes, quoting, errors, terminal and escape handling on a fixture socket) and `tests/control_smoke.py` (a real agentd: desktop launch inside bubblewrap, terminal round trip, stop, cleanup). The Guard smoke now also checks a session-scoped grant, its effect on the next request, revoke, and pause/resume against the real guardd. Set GUARDD to a compatible **test** daemon to include the Guard smoke. The runner reports a skip when omitted. The test-only approval-test binary is excluded by default. Use it only with the isolated fixtures. The runner starts temporary services and a loopback model fixture and renders with offscreen software Qt. See [VALIDATION.md](VALIDATION.md) for measured results, VM-specific reproduction and unresolved dependencies.

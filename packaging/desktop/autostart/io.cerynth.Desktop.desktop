@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cerynth
+Comment=Agent desktop, started at login
+Exec=cerynth-desktop
+Icon=utilities-system-monitor
+Terminal=false
+X-KDE-autostart-phase=2
+X-GNOME-Autostart-enabled=true

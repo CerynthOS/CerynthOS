@@ -1,4 +1,5 @@
 #pragma once
+#include <QElapsedTimer>
 #include <QFutureWatcher>
 #include <QObject>
 #include <QTimer>
@@ -32,4 +33,5 @@ class Monitor final : public QObject {
     QMap<QString, quint64> m_cursors;
     QFutureWatcher<QVariantMap> m_watcher;
     QTimer m_timer;
+    QElapsedTimer m_catalog;
 };

@@ -17,7 +17,7 @@
 namespace {
 QVariantMap collect(const QString &agent, const QString &inference, const QString &selected,
                     const QString &peer, const QMap<QString, quint64> &oldCursors,
-                    const QVariantList &oldEvents, int offset) {
+                    const QVariantList &oldEvents, int offset, bool catalog) {
     QElapsedTimer cycle;
     cycle.start();
     auto query = [&](const QString &dir, const QString &name, const QJsonObject &op) {
@@ -134,6 +134,50 @@ QVariantMap collect(const QString &agent, const QString &inference, const QStrin
         } catch (const std::exception &) {
             output["gpuUnavailable"] = true;
         }
+        if (catalog && cycle.elapsed() < 1500) {
+            // Models and harnesses change rarely; read them on a slower cadence
+            // with a short budget so a slow model backend never stalls the view.
+            output["catalog"] = true;
+            const auto optional = [&](const char *type) -> QJsonValue {
+                const auto envelope = observer::exchange(cycle, agent, "agentd.sock", {{"type", type}}, 2800);
+                const auto result = envelope.value("result").toObject();
+                if (envelope.value("version").toInt() != 1 || !result.contains("Ok"))
+                    throw std::runtime_error(
+                        result.value("Err").toString("unavailable").left(120).toStdString());
+                return result.value("Ok");
+            };
+            try {
+                QVariantList models;
+                for (const auto &value : optional("models").toArray()) {
+                    const auto model = value.toObject();
+                    if (models.size() >= 64)
+                        break;
+                    models.append(QVariantMap{{"name", observer::label(model.value("name"))},
+                                              {"size", observer::numbers(model, {"size"}).value("size")}});
+                }
+                output["models"] = models;
+            } catch (const std::exception &error) {
+                output["modelsError"] = QString::fromUtf8(error.what());
+            }
+            try {
+                QVariantList adapters;
+                for (const auto &value : optional("adapters").toArray()) {
+                    const auto adapter = value.toObject();
+                    if (adapters.size() >= 16)
+                        break;
+                    const auto name = adapter.value("name").toString(adapter.value("kind").toString());
+                    adapters.append(QVariantMap{
+                        {"name", observer::label(name)},
+                        {"installed",
+                         adapter.contains("installed") ? adapter.value("installed").toBool() : true},
+                        {"version", observer::label(adapter.value("version"))},
+                        {"authentication", observer::label(adapter.value("authentication"))}});
+                }
+                output["adapters"] = adapters;
+            } catch (const std::exception &) {
+                output["adaptersUnavailable"] = true;
+            }
+        }
         if (live.contains(peer) && peer != selected && live.contains(selected)) {
             try {
                 const auto sample = observer::accounting(
@@ -231,6 +275,10 @@ Monitor::Monitor(QString agent, QString inference, QObject *parent)
             if (m_selected.isEmpty() || !next.value("inventoryIds").toStringList().contains(m_peer))
                 m_peer.clear();
             next.remove("inventoryIds");
+            if (!next.take("catalog").toBool())
+                for (auto key : {"models", "modelsError", "adapters", "adaptersUnavailable"})
+                    if (m_data.contains(key))
+                        next[key] = m_data.value(key);
             m_data = next;
             m_cursors.clear();
             const auto encoded = next.value("cursors").toMap();
@@ -278,8 +326,12 @@ void Monitor::refresh() {
         return;
     m_busy = true;
     m_requested = m_revision;
+    const bool catalog = !m_catalog.isValid() || m_catalog.elapsed() > 30000 ||
+                         !(m_data.contains("models") || m_data.contains("modelsError"));
+    if (catalog)
+        m_catalog.start();
     m_watcher.setFuture(QtConcurrent::run(collect, m_agentDirectory, m_inferenceDirectory, m_selected, m_peer,
                                           m_cursors, m_data.value("events").toList(),
-                                          m_data.value("pollOffset", 0).toInt()));
+                                          m_data.value("pollOffset", 0).toInt(), catalog));
     emit changed();
 }

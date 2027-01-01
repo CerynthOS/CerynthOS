@@ -42,6 +42,8 @@ class Handler(socketserver.StreamRequestHandler):
         self.server.calls.append(op)
         value = self.server.reply(op)
         response = {"version": 1, "result": {"Ok": value}}
+        if isinstance(value, dict) and "__error__" in value:
+            response = {"version": 1, "result": {"Err": value["__error__"]}}
         data = value if isinstance(value, bytes) else json.dumps(response).encode()
         try:
             self.wfile.write(data + b"\n")
@@ -66,6 +68,8 @@ class Observer(unittest.TestCase):
             "resource_view": {},
             "gpu_jobs": {"devices": {}, "jobs": {}},
             "resource_accounting": {},
+            "models": [],
+            "adapters": [],
         }
         self.server.reply = self.reply
         self.addCleanup(self.server.server_close)
@@ -105,6 +109,41 @@ class Observer(unittest.TestCase):
             self.assertNotIn(diagnostic, run.stderr)
         self.assertEqual(dest.stat().st_mode & 0o077, 0)
         return json.loads(dest.read_text())
+
+    def test_model_and_harness_catalog(self):
+        self.responses["models"] = [
+            {"name": "qwen3:8b", "size": 5200000000, "digest": "never-export"},
+            {"name": "token: never-export", "size": 1},
+        ]
+        self.responses["adapters"] = [
+            {"kind": "generic_pty", "name": "generic-pty", "capabilities": ["launch"]},
+            {
+                "name": "codex",
+                "installed": True,
+                "version": "1.2.3",
+                "authentication": "logged_in",
+                "path": "/home/x/never-export",
+            },
+        ]
+        view = self.observe(duration=2600)
+        self.assertEqual(view["models"][0], {"name": "qwen3:8b", "size": 5200000000})
+        self.assertEqual(view["models"][1]["name"], "[redacted]")
+        self.assertEqual(view["adapters"][0]["name"], "generic-pty")
+        self.assertTrue(view["adapters"][0]["installed"])
+        self.assertEqual(view["adapters"][1]["version"], "1.2.3")
+        self.assertNotIn("never-export", json.dumps(view))
+        types = [c["type"] for c in self.server.calls]
+        # Refreshed every 2 s, but the catalog only on a 30 s cadence.
+        self.assertGreaterEqual(types.count("list"), 2)
+        self.assertEqual(types.count("models"), 1)
+        self.assertEqual(types.count("adapters"), 1)
+
+    def test_model_backend_error_is_shown(self):
+        self.responses["models"] = {"__error__": "cannot reach Ollama endpoint"}
+        view = self.observe()
+        self.assertEqual(view["modelsError"], "cannot reach Ollama endpoint")
+        self.assertNotIn("models", view)
+        self.assertFalse(view["stale"])
 
     def test_owner_list(self):
         self.rows += [

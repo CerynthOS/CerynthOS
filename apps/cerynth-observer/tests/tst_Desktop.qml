@@ -27,6 +27,7 @@ TestCase {
     function cleanup() {
         desktop.confirmation.close();
         desktop.guard = null;
+        desktop.controller = null;
         tryVerify(() => !desktop.confirmation.visible);
     }
     function init() {
@@ -205,12 +206,285 @@ TestCase {
         readonly property bool busy: false
         readonly property string status: "Fixture"
         property var items: []
+        property var grants: []
+        property var paused: ({})
         property string submitted: ""
+        property var commands: []
         function refresh() {
         }
         function submit(key, choice) {
             submitted = key + choice;
         }
+        function submitScoped(key, choice, scope) {
+            submitted = key + choice + ":" + scope;
+        }
+        function revokeGrant(id) {
+            commands = commands.concat(["revoke " + id]);
+        }
+        function pause(id) {
+            commands = commands.concat(["pause " + id]);
+        }
+        function resume(id) {
+            commands = commands.concat(["resume " + id]);
+        }
+    }
+    QtObject {
+        id: control
+        property bool busy: false
+        property string status: ""
+        property string terminal: ""
+        property string terminalStatus: ""
+        property string terminalSession: ""
+        readonly property string defaultWorkspace: "/work"
+        readonly property var harnesses: ["generic_pty", "opencode"]
+        property var calls: []
+        signal launched(string session)
+        function launch(name, harness, workspace, command, model, prompt, budget) {
+            calls = calls.concat([["launch", name, harness, workspace, command, model, prompt, budget.priority, budget.minutes, budget.memoryMiB, budget.cpuPercent].join("|")]);
+        }
+        function stop(id) {
+            calls = calls.concat(["stop " + id]);
+        }
+        function cleanup(id) {
+            calls = calls.concat(["cleanup " + id]);
+        }
+        function attach(id) {
+            terminalSession = id;
+            terminal = "attached to " + id;
+            terminalStatus = "Attached";
+        }
+        function detach() {
+            terminalSession = "";
+            terminal = "";
+        }
+        function send(line) {
+            calls = calls.concat(["send " + line]);
+        }
+        function interrupt() {
+            calls = calls.concat(["interrupt"]);
+        }
+    }
+    readonly property var liveSession: ({
+            id: "first",
+            spec: {
+                name: "review",
+                harness: "generic_pty"
+            },
+            state: "running",
+            boundary: "bubblewrap_systemd"
+        })
+    function withControls() {
+        control.calls = [];
+        control.status = "";
+        approvals.commands = [];
+        approvals.paused = {};
+        approvals.grants = [];
+        desktop.controller = control;
+        desktop.guard = approvals;
+        mock.data = {
+            sessions: [liveSession],
+            events: [],
+            stale: false
+        };
+        mock.selectedSession = "first";
+        tryVerify(() => !!desktop.selected);
+    }
+    function test_controlsHiddenWhenReadOnly() {
+        desktop.controller = null;
+        verify(!findChild(desktop.contentItem, "newAgent").visible);
+        mock.data = {
+            sessions: [liveSession],
+            events: [],
+            stale: false
+        };
+        mock.selectedSession = "first";
+        tryVerify(() => !!desktop.selected);
+        verify(!findChild(desktop.contentItem, "sessionActions").visible);
+        desktop.navigate(6);
+        verify(findChild(desktop.contentItem, "terminalState").text.includes("--control"));
+    }
+    function test_launchDialog() {
+        withControls();
+        const button = findChild(desktop.contentItem, "newAgent");
+        verify(button.visible && button.enabled);
+        button.clicked();
+        const dialog = findChild(desktop.contentItem, "launcher");
+        tryVerify(() => dialog.opened);
+        const confirm = findChild(dialog.contentItem, "launchConfirm");
+        verify(!confirm.enabled);
+        findChild(dialog.contentItem, "launchName").text = "Repo review";
+        compare(findChild(dialog.contentItem, "launchWorkspace").text, "/work");
+        verify(findChild(dialog.contentItem, "launchCommand").visible);
+        verify(!findChild(dialog.contentItem, "launchModel").visible);
+        verify(confirm.enabled);
+        findChild(dialog.contentItem, "launchMemory").text = "512";
+        confirm.clicked();
+        compare(control.calls, ["launch|Repo review|generic_pty|/work|bash -i|||normal|60|512|"]);
+        // Navigation is held while a dialog is open.
+        desktop.navigate(2);
+        compare(desktop.page, 0);
+        control.launched("first");
+        tryVerify(() => !dialog.visible);
+        keyClick(Qt.Key_N, Qt.ControlModifier);
+        tryVerify(() => dialog.opened);
+        findChild(dialog.contentItem, "launchHarness").currentIndex = 1;
+        verify(!findChild(dialog.contentItem, "launchCommand").visible);
+        verify(findChild(dialog.contentItem, "launchModel").visible);
+        dialog.close();
+        tryVerify(() => !dialog.visible);
+    }
+    function test_stopNeedsConfirmation() {
+        withControls();
+        const stop = findChild(desktop.contentItem, "stopSession");
+        verify(stop.visible && stop.enabled);
+        stop.clicked();
+        const dialog = findChild(desktop.contentItem, "stopConfirm");
+        tryVerify(() => dialog.opened);
+        compare(control.calls, []);
+        findChild(dialog.contentItem, "confirmStop").clicked();
+        tryVerify(() => !dialog.visible);
+        compare(control.calls, ["stop first"]);
+        mock.data = {
+            sessions: [Object.assign({}, liveSession, {
+                    state: "completed"
+                })],
+            events: [],
+            stale: false
+        };
+        tryVerify(() => !findChild(desktop.contentItem, "stopSession").visible);
+        const clean = findChild(desktop.contentItem, "cleanupSession");
+        verify(clean.visible);
+        clean.clicked();
+        compare(control.calls, ["stop first", "cleanup first"]);
+        keyClick(Qt.Key_X, Qt.ControlModifier | Qt.ShiftModifier);
+        verify(!dialog.visible);
+    }
+    function test_pauseAndResume() {
+        withControls();
+        const pause = findChild(desktop.contentItem, "pauseSession");
+        compare(pause.text, "Pause");
+        pause.clicked();
+        compare(approvals.commands, ["pause first"]);
+        approvals.paused = {
+            first: "Paused"
+        };
+        tryCompare(pause, "text", "Resume");
+        verify(findChild(desktop.contentItem, "pausedState").visible);
+        keyClick(Qt.Key_P, Qt.ControlModifier | Qt.ShiftModifier);
+        compare(approvals.commands, ["pause first", "resume first"]);
+        verify(findChild(desktop.contentItem, "homeSummary").text.includes("1 paused"));
+    }
+    function test_terminalAttachesOnlyWhileShown() {
+        withControls();
+        compare(control.terminalSession, "");
+        keyClick(Qt.Key_T, Qt.ControlModifier);
+        tryCompare(desktop, "page", 6);
+        tryCompare(control, "terminalSession", "first");
+        compare(findChild(desktop.contentItem, "terminalOutput").text, "attached to first");
+        const input = findChild(desktop.contentItem, "terminalInput");
+        input.text = "ls -la";
+        input.accepted();
+        compare(input.text, "");
+        findChild(desktop.contentItem, "interrupt").clicked();
+        compare(control.calls, ["send ls -la", "interrupt"]);
+        desktop.navigate(0);
+        tryCompare(control, "terminalSession", "");
+    }
+    function test_scopedApprovalAndGrants() {
+        withControls();
+        approvals.items = [
+            {
+                key: "k",
+                id: "request",
+                session: "first",
+                action: "git.push  ·  origin/main",
+                args: "{\n    \"refspec\": \"main\"\n}",
+                task: "task-1",
+                scopable: true,
+                risk: "medium",
+                expires: Date.now() / 1000 + 80,
+                clear: true
+            }
+        ];
+        approvals.grants = [
+            {
+                id: "grant-1",
+                session: "first",
+                kind: "fs.read",
+                target: "docs/*",
+                scope: "session",
+                uses: 3,
+                expires: Date.now() / 1000 + 600
+            }
+        ];
+        desktop.navigate(3);
+        const list = findChild(desktop.contentItem, "pending");
+        tryVerify(() => list.itemAtIndex(0) !== null);
+        const row = list.itemAtIndex(0);
+        verify(findChild(row, "requestArgs").text.includes("refspec"));
+        const scope = findChild(row, "scope");
+        verify(scope.visible);
+        compare(scope.count, 3);
+        scope.currentIndex = 2;
+        const approve = findChild(row, "approve");
+        compare(approve.text, "Approve…");
+        approve.clicked();
+        const dialog = desktop.confirmation;
+        tryVerify(() => dialog.visible);
+        const confirm = findChild(dialog.contentItem, "confirmDecision");
+        compare(confirm.text, "Approve for session");
+        confirm.clicked();
+        tryVerify(() => !dialog.visible);
+        compare(approvals.submitted, "kapprove:session");
+        const grants = findChild(desktop.contentItem, "grants");
+        tryVerify(() => grants.itemAtIndex(0) !== null);
+        findChild(grants.itemAtIndex(0), "revokeGrant").clicked();
+        compare(approvals.commands, ["revoke grant-1"]);
+        approvals.items = [Object.assign({}, approvals.items[0], {
+                task: "",
+                scopable: false
+            })];
+        tryVerify(() => list.itemAtIndex(0) !== null && !findChild(list.itemAtIndex(0), "scope").visible);
+        approvals.items = [];
+    }
+    function test_modelsPage() {
+        mock.data = {
+            sessions: [],
+            events: [],
+            stale: false,
+            modelsError: "cannot reach Ollama endpoint"
+        };
+        desktop.navigate(2);
+        verify(findChild(desktop.contentItem, "models").text.includes("cannot reach Ollama"));
+        mock.data = {
+            sessions: [],
+            events: [],
+            stale: false,
+            models: [
+                {
+                    name: "qwen3:8b",
+                    size: 5242880000
+                }
+            ],
+            adapters: [
+                {
+                    name: "codex",
+                    installed: true,
+                    version: "1.2.3",
+                    authentication: "logged_in"
+                },
+                {
+                    name: "hermes",
+                    installed: false,
+                    version: "not_installed",
+                    authentication: "not_installed"
+                }
+            ]
+        };
+        verify(findChild(desktop.contentItem, "models").text.includes("qwen3:8b  ·  5000.0 MiB"));
+        const harnesses = findChild(desktop.contentItem, "harnesses").text;
+        verify(harnesses.includes("codex  ·  installed 1.2.3  ·  logged_in"));
+        verify(harnesses.includes("hermes  ·  not installed"));
     }
     function test_decision() {
         desktop.guard = approvals;
@@ -339,7 +613,7 @@ TestCase {
         tryVerify(() => list.itemAtIndex(1) !== null);
         mouseClick(list.itemAtIndex(1));
         tryCompare(demo.backend, "selectedSession", demo.view.sessions[1].id);
-        for (let page = 0; page < 6; ++page) {
+        for (let page = 0; page < 7; ++page) {
             demo.navigate(page);
             compare(demo.page, page);
             compare(findChild(demo.contentItem, "pageSelector").currentIndex, page);

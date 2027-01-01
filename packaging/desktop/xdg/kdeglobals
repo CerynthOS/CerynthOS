@@ -1,0 +1,7 @@
+# System-wide Plasma defaults for the CerynthOS image (users can still change them).
+[General]
+ColorScheme=Cerynth
+
+[KDE]
+LookAndFeelPackage=org.kde.breezedark.desktop
+SingleClick=false

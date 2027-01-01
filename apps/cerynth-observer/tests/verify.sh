@@ -20,11 +20,14 @@ if grep -Eq 'QWARN|QFATAL|TypeError|ReferenceError|Binding loop' "$work/ui.log";
 grep '^Totals:' "$work/ui.log"
 client="$build/cerynth-observer"
 "$client" --prototype --exit-after-ms 1100
+"$client" --control --guard-directory "$work/missing" --agent-directory "$work/missing" --inference-directory "$work/missing" --no-notifications --exit-after-ms 1100
 "$client" --agent-directory "$work/missing" --inference-directory "$work/missing" --exit-after-ms 1100 --snapshot-json "$work/offline.json" --capture "$work/offline.png"
 python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["stale"] and data["readOnly"] and not data["sessions"]' "$work/offline.json"
 python3 "$app/tests/test_observer.py" "$client"
 python3 "$app/tests/test_approvals.py" "$build/approval-test"
+python3 "$app/tests/test_control.py" "$build/control-test"
 python3 "$app/tests/runtime_smoke.py" "$client" target/debug/cerynth-agentd target/debug/cerynth-inferenced
+python3 "$app/tests/control_smoke.py" "$build/control-test" target/debug/cerynth-agentd
 if [[ -n ${GUARDD:-} ]]; then
     python3 "$app/tests/guard_smoke.py" "$build/approval-test" target/debug/cerynth-agentd "$GUARDD"
 else

@@ -1,6 +1,42 @@
 # Person 4 validation record
 
-## Current review · 2027-01-01
+## Continuation · 2027-01-01 (Arch x86-64 host, Qt 6.12.1)
+
+This continuation turns the read-only observer into the desktop the Phase 4 gate asks for: a user can start, supervise, approve and stop agents from the graphical environment. All previous behaviour and tests are kept. Changes stay in `apps/cerynth-observer` and the new `packaging/desktop`. No daemon, contract or lockfile changed.
+
+### Added
+
+| Plan item | Implementation | Evidence |
+|---|---|---|
+| Start and stop agents from the GUI | `controller.cpp`: New agent dialog (PTY command or harness with model and task), Stop with confirmation, Clean up | `test_control.py` (11), `control_smoke.py` against real agentd: launch with a budget (weight 400, 512 MiB, 30 min stored by agentd) ran inside `bubblewrap_systemd`, stop reached `cancelled`, cleanup, refused second stop |
+| Integrated agent terminal | Terminal page: incremental output, escape stripping across chunk boundaries, line input, Ctrl+C | fixture terminal test; real round trip `echo desk-$((6*7))` → `desk-42` |
+| Approval Center | Full arguments shown (so `git.push`, `credential.use`, `session.spawn` can be decided), scope once/task/session, standing grants with Revoke, Pause/Resume | `test_approvals.py` (15, incl. scopes, oversized and bidi-disguised requests); `guard_smoke.py` against real guardd: session grant skips the next prompt, revoke restores it, pause makes Guard deny, resume restores |
+| Model status screen | Models page: local models, harness install/login state, inference queue, GPU | `test_model_and_harness_catalog`, `test_model_backend_error_is_shown`; models and harnesses are read on a 30 s cadence with a short budget so a slow model backend never stalls the view |
+| Notifications | freedesktop notification for each new approval request and each session that turns failed; 5 s Guard refresh | manual; skipped under offscreen and with `--no-notifications` |
+| Agent Home, keyboard session actions | Home summary and New agent; Ctrl+N, Ctrl+T, Ctrl+7, Ctrl+Shift+X, Ctrl+Shift+P | 7 new QML tests (`tst_Desktop.qml`) |
+| Customized Plasma environment | `packaging/desktop`: `cerynth-desktop` launcher (finds Guard), menu entry with Meta+A, autostart, Cerynth colour scheme, `/etc/xdg` defaults, user and image installers | shellcheck, desktop-file-validate, staged overlay tree checked |
+
+### Fresh execution
+
+- `tests/verify.sh` with `GUARDD` set to the unmodified Guard build (`feat/guard-sandbox`): **26 QML, 31 client, 15 Guard adapter, 11 controller tests pass**, plus the runtime smoke, the control smoke and the Guard smoke. Offscreen repaint: 169 frames, 16.7 ms p95 (synthetic repaint timer, no display-latency claim).
+- The real binary with `--control --guard-directory` against live agentd and guardd ran 4 s offscreen with no QML diagnostics.
+- qmllint, qmlformat, clang-format (LLVM, 4, 110), ruff check and format, shellcheck: clean.
+- Screenshots of Home, Approvals, Models, Terminal and the launcher were inspected at 1120 × 760.
+
+### Changed behaviour (deliberate)
+
+- A request whose arguments fit on screen (compact JSON ≤ 2,000 characters, no bidi/format characters) can now be approved. Before, any non-empty arguments blocked approval, which made `git.push` and most real requests undecidable. Larger arguments still allow only Deny. The test that encoded the old rule is replaced by `test_arguments_shown_in_full_can_be_approved`, `test_oversized_arguments_cannot_be_approved` and `test_disguised_target_cannot_be_approved`.
+- Approval targets use a narrower check than exported labels. The label filter hides paths, addresses and emails, which made `fs.read /home/...` impossible to approve. Targets are shown only in the live window, and exports are refused while Guard or control is on.
+- The ARM Guard build failure recorded below (`SYS_iopl`, `SYS_ioperm`) is fixed on `feat/guard-sandbox`: they are now x86-64 only. `cerynth-security` was cross-checked for aarch64 (check and clippy). A rerun on the ARM VM with the unmodified Guard is still needed to close that item.
+
+### Still needs people or hardware
+
+- Usability sessions with real users (protocol in `docs/desktop/usability-study.md`).
+- A physical-display run: input latency, screen reader, multi-monitor.
+- The recorded reference demonstration (`docs/desktop/reference-demo.md`), which needs a local model and an authenticated cloud harness.
+- ARM VM rerun with the unmodified Guard.
+
+## Previous review · 2027-01-01 (ARM64 VM)
 
 **Ready for teammate review and client integration.** All ten client tasks have test coverage. Unmodified ARM Guard integration, the nested accounting demonstration and two workspace gates remain open. The verification below ran on the Linux ARM64 VM over SSH with Qt 6.10.2. All working changes remain unstaged in `apps/cerynth-observer`. The private evidence directory is `target/p4.review.FtAuym`. See [README.md](README.md) for the production build and graphical launch commands.
 

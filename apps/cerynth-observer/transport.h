@@ -25,9 +25,10 @@ class ReadRejected final : public std::runtime_error {
   public:
     ReadRejected() : std::runtime_error("Service rejected this read operation") {}
 };
-inline QJsonValue request(const QElapsedTimer &cycle, const QString &directory, const QString &socketName,
-                          const QJsonObject &operation) {
-    if (cycle.elapsed() >= 3500)
+// One bounded exchange. Returns the parsed reply line; `budget` caps the whole call.
+inline QJsonObject exchange(const QElapsedTimer &cycle, const QString &directory, const QString &socketName,
+                            const QJsonObject &operation, qint64 budget = 3500) {
+    if (cycle.elapsed() >= budget)
         throw std::runtime_error("Refresh deadline exceeded");
     if (!privateDirectory(directory))
         throw std::runtime_error("Private service directory unavailable");
@@ -59,7 +60,7 @@ inline QJsonValue request(const QElapsedTimer &cycle, const QString &directory, 
     while (!bytes.contains('\n')) {
         if (socket.bytesAvailable() == 0 && socket.state() == QLocalSocket::UnconnectedState)
             throw std::runtime_error("Service disconnected");
-        if (cycle.elapsed() >= 3500 || deadline.elapsed() > 2500)
+        if (cycle.elapsed() >= budget || deadline.elapsed() > 2500)
             throw std::runtime_error("Service response deadline exceeded");
         if (socket.bytesAvailable() == 0 && !socket.waitForReadyRead(250))
             continue;
@@ -69,14 +70,46 @@ inline QJsonValue request(const QElapsedTimer &cycle, const QString &directory, 
     }
     QJsonParseError error{};
     const auto envelope = QJsonDocument::fromJson(bytes.left(bytes.indexOf('\n')), &error).object();
-    if (error.error == QJsonParseError::NoError && guard && !envelope.isEmpty())
+    if (error.error != QJsonParseError::NoError || envelope.isEmpty())
+        throw std::runtime_error("Unsupported service response");
+    return envelope;
+}
+
+inline QJsonValue request(const QElapsedTimer &cycle, const QString &directory, const QString &socketName,
+                          const QJsonObject &operation) {
+    const auto envelope = exchange(cycle, directory, socketName, operation);
+    if (socketName == "guard.sock")
         return envelope;
-    if (error.error != QJsonParseError::NoError || envelope.value("version").toInt() != 1)
+    if (envelope.value("version").toInt() != 1)
         throw std::runtime_error("Unsupported service response");
     const auto result = envelope.value("result").toObject();
     if (result.size() != 1 || !result.contains("Ok"))
         throw ReadRejected();
     return result.value("Ok");
+}
+
+// A control call to agentd: the result, or the daemon's error text (bounded, plain).
+struct Outcome {
+    bool ok = false;
+    QJsonValue value;
+    QString error;
+};
+inline Outcome control(const QString &directory, const QJsonObject &operation, qint64 budget = 8000) {
+    QElapsedTimer cycle;
+    cycle.start();
+    try {
+        const auto envelope = exchange(cycle, directory, "agentd.sock", operation, budget);
+        const auto result = envelope.value("result").toObject();
+        if (envelope.value("version").toInt() != 1 || result.size() != 1)
+            return {false, {}, "Unsupported service response"};
+        if (result.contains("Ok"))
+            return {true, result.value("Ok"), {}};
+        QString text = result.value("Err").toString("Request rejected").left(240);
+        text.removeIf([](QChar c) { return c.isNonCharacter() || (c.category() == QChar::Other_Control); });
+        return {false, {}, text};
+    } catch (const std::exception &e) {
+        return {false, {}, QString::fromUtf8(e.what())};
+    }
 }
 
 } // namespace observer

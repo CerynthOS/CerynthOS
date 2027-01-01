@@ -64,6 +64,8 @@ class Tests(unittest.TestCase):
         self.reject = False
         self.revoke = False
         self.wrong_risk = False
+        self.grant_rows = []
+        self.guard_sessions = []
         self.serve(
             "agentd.sock",
             lambda _: {
@@ -83,6 +85,15 @@ class Tests(unittest.TestCase):
         self.serve("guard.sock", self.guard)
 
     def guard(self, msg):
+        if msg["op"] == "grants":
+            return {"type": "grants", "grants": self.grant_rows}
+        if msg["op"] == "sessions":
+            return {"type": "sessions", "sessions": self.guard_sessions}
+        if msg["op"] in ("revoke_grant", "pause_session", "resume_session"):
+            self.requests.append(msg)
+            if msg["op"] == "revoke_grant":
+                return {"type": "ok"}
+            return {"type": "paused", "sessions": [A], "processes": {}}
         if msg["op"] == "pending_approvals":
             result = json.loads(
                 json.dumps({"type": "pending", "approvals": self.listing})
@@ -183,19 +194,82 @@ class Tests(unittest.TestCase):
         self.assertIn("0 Already submitted", self.run_client("refresh-after-submit"))
         self.assertEqual(len(self.requests), 1)
 
-    def test_valid_digest_with_hidden_arguments(self):
-        self.row["action"]["args"] = {"private": "never-export"}
+    def redigest(self):
         data = json.dumps(
             {"action": self.row["action"], "session_id": A},
             sort_keys=True,
             separators=(",", ":"),
+            ensure_ascii=False,  # Guard and Qt hash raw UTF-8
         )
         self.row["approval"]["digest"] = (
             "sha256:" + hashlib.sha256(data.encode()).hexdigest()
         )
+
+    def test_arguments_shown_in_full_can_be_approved(self):
+        # Arguments that fit on screen are displayed verbatim, so the person
+        # sees everything Guard will authorize (for example a git push).
+        self.row["action"] = {
+            "kind": "git.push",
+            "target": "origin/main",
+            "args": {"remote": "origin", "refspec": "never-export"},
+        }
+        self.redigest()
+        self.assertIn("confirmed one-time", self.run_client())
+        self.assertEqual(len(self.requests), 1)
+
+    def test_oversized_arguments_cannot_be_approved(self):
+        self.row["action"]["args"] = {"private": "never-export" * 400}
+        self.redigest()
         self.assertIn("changed", self.run_client())
         self.assertFalse(self.requests)
         self.assertIn("confirmed denial", self.run_client("deny"))
+
+    def test_disguised_target_cannot_be_approved(self):
+        self.row["action"]["target"] = "safe\u202etxt.exe"
+        self.redigest()
+        self.assertIn("changed", self.run_client())
+        self.assertFalse(self.requests)
+
+    def test_scoped_approval_and_grant_controls(self):
+        self.row["task_id"] = "task-7"
+        self.grant_rows = [
+            {
+                "grant_id": B,
+                "session_id": A,
+                "kind": "fs.read",
+                "target": "example.txt",
+                "scope": "session",
+                "expires_at": int(time.time()) + 60,
+                "uses": 2,
+            }
+        ]
+        self.guard_sessions = [{"session_id": A, "paused": {"since": 1}}]
+        for scope in ["task", "session"]:
+            self.requests.clear()
+            self.assertIn(
+                "approval for this " + scope, self.run_client("approve-" + scope)
+            )
+            self.assertEqual(self.requests[0]["response"]["scope"], scope)
+        listing = self.run_client("list")
+        self.assertIn("grants 1 paused 1", listing)
+        self.requests.clear()
+        self.assertIn("revoked", self.run_client("revoke"))
+        self.assertIn("paused the session", self.run_client("pause:" + A))
+        self.assertIn("resumed", self.run_client("resume:" + A))
+        self.assertIn("no longer visible", self.run_client("pause:" + B))
+        self.assertEqual(
+            [r["op"] for r in self.requests],
+            ["revoke_grant", "pause_session", "resume_session"],
+        )
+
+    def test_spawn_and_taskless_requests_stay_single_use(self):
+        self.row["action"] = {"kind": "session.spawn", "target": "child", "args": {}}
+        self.redigest()
+        self.assertIn("changed", self.run_client("approve-session"))
+        self.row["action"] = {"kind": "fs.read", "target": "example.txt", "args": {}}
+        self.redigest()
+        self.assertIn("changed", self.run_client("approve-task"))
+        self.assertFalse(self.requests)
 
     def test_authority_rejects(self):
         self.reject = True

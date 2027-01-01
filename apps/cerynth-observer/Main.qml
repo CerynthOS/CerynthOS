@@ -7,6 +7,26 @@ ApplicationWindow {
     id: root
     required property var backend
     property var guard: null
+    property var controller: null
+    readonly property var terminalStates: ["completed", "failed", "cancelled"]
+    function isTerminal(session) {
+        return !!session && root.terminalStates.includes(session.state);
+    }
+    function isPaused(id) {
+        return !!root.guard && !!root.guard.paused && !!root.guard.paused[id];
+    }
+    function openTerminal() {
+        if (root.controller && root.selected)
+            root.navigate(6);
+    }
+    function togglePause() {
+        if (!root.guard || root.guard.busy || !root.selected || root.isTerminal(root.selected))
+            return;
+        if (root.isPaused(root.selected.id))
+            root.guard.resume(root.selected.id);
+        else
+            root.guard.pause(root.selected.id);
+    }
     readonly property alias confirmation: decision
     onViewChanged: if (view && decision && decision.visible && decision.record && (view.stale || !(view.sessions || []).some(s => s.id === decision.record.session)))
         decision.reject()
@@ -24,7 +44,7 @@ ApplicationWindow {
         }
     }
     function navigate(index: int) {
-        if (!decision.visible && index >= 0 && index < tabs.count)
+        if (!decision.visible && !launcher.visible && !stopConfirm.visible && index >= 0 && index < tabs.count)
             tabs.setCurrentIndex(index);
     }
     Shortcut {
@@ -52,6 +72,30 @@ ApplicationWindow {
         onActivated: root.navigate(5)
     }
     Shortcut {
+        sequence: "Ctrl+7"
+        onActivated: root.navigate(6)
+    }
+    Shortcut {
+        sequence: "Ctrl+N"
+        enabled: !!root.controller && !root.view.stale
+        onActivated: launcher.open()
+    }
+    Shortcut {
+        sequence: "Ctrl+T"
+        enabled: !!root.controller && !!root.selected
+        onActivated: root.openTerminal()
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+X"
+        enabled: !!root.controller && !!root.selected && !root.isTerminal(root.selected)
+        onActivated: stopConfirm.ask(root.selected)
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+P"
+        enabled: !!root.guard && !!root.selected
+        onActivated: root.togglePause()
+    }
+    Shortcut {
         sequence: "Ctrl+R"
         enabled: !root.backend.refreshing
         onActivated: root.backend.refresh()
@@ -59,7 +103,7 @@ ApplicationWindow {
     width: 1120
     height: 760
     visible: true
-    title: "Cerynth Observer"
+    title: "Cerynth"
     readonly property bool compact: width < 880
     readonly property color ink: "#f0f6fb"
     readonly property color muted: "#adc2d6"
@@ -67,7 +111,7 @@ ApplicationWindow {
     readonly property color surface: "#172432"
     readonly property color caution: "#ffc879"
     readonly property string connection: prototypeMode ? "Demo" : view.stale ? (view.agentError ? "Offline" : "Connecting") : "Live"
-    readonly property var pages: ["Sessions", "Timeline", "GPU", "Approvals", "Agents", "Compare"]
+    readonly property var pages: ["Home", "Timeline", "Models", "Approvals", "Agents", "Compare", "Terminal"]
     minimumWidth: 400
     minimumHeight: 500
     font.family: "DejaVu Sans"
@@ -137,7 +181,7 @@ ApplicationWindow {
                 color: root.accent
             }
             Label {
-                text: root.compact ? "Observer" : "Cerynth Observer"
+                text: root.compact ? "Cerynth" : "Cerynth Agent Desktop"
                 font.pixelSize: 18
                 font.bold: true
                 color: root.ink
@@ -227,6 +271,23 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     Layout.minimumWidth: 0
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Caption {
+                            objectName: "homeSummary"
+                            readonly property var all: root.view.sessions || []
+                            text: all.filter(s => !root.isTerminal(s)).length + " active  ·  " + (root.guard ? root.guard.items.length : all.filter(s => s.state === "waiting_for_approval").length) + " awaiting approval  ·  " + all.filter(s => s.state === "failed").length + " failed" + (root.guard && root.guard.paused ? "  ·  " + Object.keys(root.guard.paused).length + " paused" : "")
+                            maximumLineCount: 2
+                        }
+                        Button {
+                            objectName: "newAgent"
+                            text: "New agent"
+                            visible: !!root.controller
+                            enabled: !!root.controller && !root.controller.busy && !root.view.stale
+                            Accessible.description: "Start a managed agent session with Ctrl+N"
+                            onClicked: launcher.open()
+                        }
+                    }
                     TextField {
                         id: filter
                         objectName: "sessionSearch"
@@ -360,6 +421,58 @@ ApplicationWindow {
                             visible: !!root.selected
                             text: root.selected ? "Created  " + root.whenRecorded(root.selected.created_at_ms) + "\nUpdated  " + root.whenRecorded(root.selected.updated_at_ms) : ""
                         }
+                        Caption {
+                            objectName: "pausedState"
+                            visible: !!root.selected && root.isPaused(root.selected.id)
+                            text: root.selected && root.isPaused(root.selected.id) ? root.guard.paused[root.selected.id] + ". Guard denies its actions until resumed." : ""
+                            color: root.caution
+                        }
+                        Flow {
+                            objectName: "sessionActions"
+                            visible: !!root.selected && (!!root.controller || !!root.guard)
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Button {
+                                objectName: "openTerminal"
+                                text: "Terminal"
+                                visible: !!root.controller
+                                Accessible.description: "Open the agent terminal with Ctrl+T"
+                                onClicked: root.openTerminal()
+                            }
+                            Button {
+                                objectName: "pauseSession"
+                                text: root.selected && root.isPaused(root.selected.id) ? "Resume" : "Pause"
+                                visible: !!root.guard
+                                enabled: !!root.guard && !root.guard.busy && !root.isTerminal(root.selected)
+                                Accessible.description: "Pause or resume with Ctrl+Shift+P"
+                                onClicked: root.togglePause()
+                            }
+                            Button {
+                                objectName: "stopSession"
+                                text: "Stop"
+                                visible: !!root.controller && !root.isTerminal(root.selected)
+                                enabled: !!root.controller && !root.controller.busy
+                                Accessible.description: "Stop the session and its children with Ctrl+Shift+X"
+                                onClicked: stopConfirm.ask(root.selected)
+                            }
+                            Button {
+                                objectName: "cleanupSession"
+                                text: "Clean up"
+                                visible: !!root.controller && root.isTerminal(root.selected)
+                                enabled: !!root.controller && !root.controller.busy
+                                onClicked: root.controller.cleanup(root.selected.id)
+                            }
+                        }
+                        Caption {
+                            objectName: "controlStatus"
+                            visible: !!root.controller && root.controller.status !== ""
+                            text: root.controller ? root.controller.status : ""
+                            color: root.accent
+                        }
+                        Caption {
+                            visible: !!root.guard && root.guard.status !== "" && !!root.selected
+                            text: root.guard ? root.guard.status : ""
+                        }
                         Rectangle {
                             Layout.fillWidth: true
                             implicitHeight: 1
@@ -471,6 +584,25 @@ ApplicationWindow {
             }
             ColumnLayout {
                 Caption {
+                    text: "Models"
+                    font.pixelSize: 20
+                    font.bold: true
+                    color: root.ink
+                }
+                Caption {
+                    objectName: "models"
+                    text: root.view.models ? (root.view.models.length ? root.view.models.map(m => m.name + "  ·  " + root.bytes(m.size) + " on disk").join("\n") : "No local models installed") : root.view.modelsError ? "Model backend unavailable: " + root.view.modelsError : "Waiting for the model backend"
+                    color: root.view.models ? root.ink : root.caution
+                }
+                Caption {
+                    objectName: "harnesses"
+                    visible: !!root.view.adapters
+                    text: "Harnesses\n" + (root.view.adapters || []).map(a => a.name + "  ·  " + (a.installed ? "installed" + (a.version && a.version !== "[redacted]" ? " " + a.version : "") + (a.authentication && a.authentication !== "[redacted]" ? "  ·  " + a.authentication : "") : "not installed")).join("\n")
+                }
+                Caption {
+                    text: !root.view.inference ? "Inference coordinator unavailable" : "Inference  ·  " + root.quantity(root.view.inference.active_requests) + " active, " + root.quantity(root.view.inference.admitted_and_waiting_requests) + " waiting  ·  " + root.quantity(root.view.inference.model_residency_holds) + " residency holds"
+                }
+                Caption {
                     text: "GPU admission is cooperative. Device usage covers the whole GPU. A request does not reserve a hardware partition."
                     color: root.caution
                 }
@@ -579,7 +711,44 @@ ApplicationWindow {
                                 visible: !requestRow.modelData.clear
                                 text: "Full details are unavailable here. Review in Guard to approve."
                             }
+                            Caption {
+                                objectName: "requestArgs"
+                                visible: !!requestRow.modelData.args
+                                text: requestRow.modelData.args || ""
+                                font.family: "DejaVu Sans Mono"
+                                font.pixelSize: 12
+                                color: root.ink
+                            }
+                            Caption {
+                                visible: !!requestRow.modelData.task
+                                text: "Task  " + (requestRow.modelData.task || "")
+                            }
                             RowLayout {
+                                Layout.fillWidth: true
+                                ComboBox {
+                                    id: scopePicker
+                                    objectName: "scope"
+                                    implicitHeight: 34
+                                    Layout.preferredWidth: 190
+                                    visible: !!requestRow.modelData.scopable
+                                    Accessible.name: "Approval scope"
+                                    textRole: "label"
+                                    valueRole: "value"
+                                    model: [
+                                        {
+                                            label: "Only this action",
+                                            value: "once"
+                                        },
+                                        {
+                                            label: "This task",
+                                            value: "task"
+                                        },
+                                        {
+                                            label: "This session",
+                                            value: "session"
+                                        }
+                                    ].filter(o => o.value !== "task" || !!requestRow.modelData.task)
+                                }
                                 Button {
                                     objectName: "deny"
                                     text: "Deny"
@@ -588,11 +757,47 @@ ApplicationWindow {
                                 }
                                 Button {
                                     objectName: "approve"
-                                    text: "Approve once"
+                                    text: scopePicker.visible && scopePicker.currentValue !== "once" ? "Approve…" : "Approve once"
                                     enabled: review.current(requestRow.modelData) && requestRow.modelData.clear
-                                    onClicked: decision.ask(requestRow.modelData, "approve")
+                                    onClicked: decision.ask(requestRow.modelData, "approve", scopePicker.visible ? scopePicker.currentValue : "once")
                                 }
                             }
+                        }
+                    }
+                }
+                Caption {
+                    visible: !!root.guard
+                    text: "Standing grants"
+                    font.bold: true
+                    color: root.ink
+                }
+                Caption {
+                    visible: !!root.guard && (root.guard.grants || []).length === 0
+                    text: "None. Approvals for a task or session appear here until they expire or are revoked."
+                }
+                ListView {
+                    id: grantList
+                    objectName: "grants"
+                    visible: !!root.guard && count > 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(contentHeight, 150)
+                    clip: true
+                    spacing: 6
+                    model: root.guard ? root.guard.grants || [] : []
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: RowLayout {
+                        id: grantRow
+                        required property var modelData
+                        width: grantList.width - 14
+                        Caption {
+                            text: grantRow.modelData.kind + "  ·  " + grantRow.modelData.target + "  ·  " + grantRow.modelData.scope + "\nUsed " + grantRow.modelData.uses + " times  ·  Expires " + root.whenRecorded(grantRow.modelData.expires * 1000)
+                            color: root.ink
+                        }
+                        Button {
+                            objectName: "revokeGrant"
+                            text: "Revoke"
+                            enabled: !root.guard.busy
+                            onClicked: root.guard.revokeGrant(grantRow.modelData.id)
                         }
                     }
                 }
@@ -786,9 +991,310 @@ ApplicationWindow {
                     }
                 }
             }
+            ColumnLayout {
+                id: terminalPage
+                objectName: "terminalPage"
+                // Attach only while this page is shown, to the selected session.
+                readonly property string target: visible && !!root.controller && !!root.selected ? root.selected.id : ""
+                onTargetChanged: {
+                    if (!root.controller)
+                        return;
+                    if (target)
+                        root.controller.attach(target);
+                    else
+                        root.controller.detach();
+                }
+                Caption {
+                    text: root.selected ? root.selected.spec.name + "  ·  Terminal" : "Agent terminal"
+                    font.pixelSize: 20
+                    font.bold: true
+                    color: root.ink
+                }
+                Caption {
+                    objectName: "terminalState"
+                    text: !root.controller ? "Session control is off. Start Cerynth with --control to use the terminal." : !root.selected ? "Choose a session on Home, then return here with Ctrl+7." : root.controller.terminalStatus + (root.isTerminal(root.selected) ? "  ·  Session ended; output is read-only." : "")
+                    color: root.controller && root.selected ? root.muted : root.caution
+                }
+                ScrollView {
+                    id: terminalScroll
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    TextArea {
+                        id: terminalText
+                        objectName: "terminalOutput"
+                        readOnly: true
+                        textFormat: TextEdit.PlainText
+                        wrapMode: TextEdit.WrapAnywhere
+                        font.family: "DejaVu Sans Mono"
+                        font.pixelSize: 13
+                        color: root.ink
+                        selectByMouse: true
+                        text: root.controller ? root.controller.terminal : ""
+                        onTextChanged: cursorPosition = length
+                        Accessible.name: "Terminal output"
+                        background: Rectangle {
+                            color: "#070d14"
+                            radius: 6
+                        }
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    enabled: !!root.controller && !!root.selected && !root.isTerminal(root.selected)
+                    TextField {
+                        id: terminalInput
+                        objectName: "terminalInput"
+                        Layout.fillWidth: true
+                        placeholderText: "Type input for the agent and press Return"
+                        placeholderTextColor: root.muted
+                        color: root.ink
+                        font.family: "DejaVu Sans Mono"
+                        maximumLength: 4096
+                        implicitHeight: 34
+                        leftPadding: 10
+                        background: Rectangle {
+                            radius: 6
+                            color: root.surface
+                            border.color: terminalInput.activeFocus ? root.accent : "#496079"
+                        }
+                        Accessible.name: placeholderText
+                        onAccepted: {
+                            root.controller.send(text);
+                            clear();
+                        }
+                    }
+                    Button {
+                        text: "Send"
+                        onClicked: terminalInput.accepted()
+                    }
+                    Button {
+                        objectName: "interrupt"
+                        text: "Ctrl+C"
+                        Accessible.description: "Send an interrupt to the agent"
+                        onClicked: root.controller.interrupt()
+                    }
+                }
+            }
         }
         Caption {
-            text: root.guard ? "Guard enabled for one-time decisions. Session controls are read-only." : "Read-only session monitor"
+            text: (root.guard ? "Guard connected: approvals, grants and pause." : "Guard not connected.") + "  " + (root.controller ? "Session control on: launch, stop and terminal." : "Session controls are read-only.")
+        }
+    }
+    Dialog {
+        id: launcher
+        objectName: "launcher"
+        parent: root.contentItem
+        anchors.centerIn: parent
+        modal: true
+        focus: true
+        width: Math.min(560, root.width - 24)
+        title: "Start a managed agent"
+        readonly property bool pty: fieldHarness.currentText === "generic_pty"
+        property bool submitted: false
+        onOpened: {
+            submitted = false;
+            fieldName.forceActiveFocus();
+            if (!fieldWorkspace.text && root.controller)
+                fieldWorkspace.text = root.controller.defaultWorkspace;
+        }
+        contentItem: ColumnLayout {
+            Caption {
+                text: "agentd runs the session in its sandbox and registers it with Guard. Budgets and policy come from the daemons."
+            }
+            TextField {
+                id: fieldName
+                objectName: "launchName"
+                Layout.fillWidth: true
+                placeholderText: "Name, for example Repository review"
+                maximumLength: 256
+                color: root.ink
+                placeholderTextColor: root.muted
+                Accessible.name: "Session name"
+            }
+            ComboBox {
+                id: fieldHarness
+                objectName: "launchHarness"
+                Layout.fillWidth: true
+                implicitHeight: 34
+                model: root.controller ? root.controller.harnesses : []
+                Accessible.name: "Harness"
+            }
+            TextField {
+                id: fieldWorkspace
+                objectName: "launchWorkspace"
+                Layout.fillWidth: true
+                placeholderText: "Workspace directory (absolute path)"
+                color: root.ink
+                placeholderTextColor: root.muted
+                Accessible.name: "Workspace directory"
+            }
+            TextField {
+                id: fieldCommand
+                objectName: "launchCommand"
+                visible: launcher.pty
+                Layout.fillWidth: true
+                placeholderText: "Command, for example bash -i"
+                text: "bash -i"
+                color: root.ink
+                placeholderTextColor: root.muted
+                font.family: "DejaVu Sans Mono"
+                Accessible.name: "Command"
+            }
+            TextField {
+                id: fieldModel
+                objectName: "launchModel"
+                visible: !launcher.pty
+                Layout.fillWidth: true
+                placeholderText: "Model, for example qwen3:8b"
+                color: root.ink
+                placeholderTextColor: root.muted
+                Accessible.name: "Model"
+            }
+            TextArea {
+                id: fieldPrompt
+                objectName: "launchPrompt"
+                visible: !launcher.pty
+                Layout.fillWidth: true
+                Layout.preferredHeight: 90
+                placeholderText: "Task for the agent"
+                wrapMode: TextEdit.Wrap
+                color: root.ink
+                placeholderTextColor: root.muted
+                Accessible.name: "Task"
+            }
+            GridLayout {
+                Layout.fillWidth: true
+                columns: root.compact ? 2 : 4
+                Label {
+                    text: "Priority"
+                    color: root.muted
+                }
+                ComboBox {
+                    id: fieldPriority
+                    objectName: "launchPriority"
+                    Layout.fillWidth: true
+                    implicitHeight: 34
+                    model: ["normal", "high", "background"]
+                    Accessible.name: "CPU priority"
+                }
+                Label {
+                    text: "Time limit (min)"
+                    color: root.muted
+                }
+                TextField {
+                    id: fieldMinutes
+                    objectName: "launchMinutes"
+                    Layout.fillWidth: true
+                    text: "60"
+                    inputMethodHints: Qt.ImhDigitsOnly
+                    validator: IntValidator {
+                        bottom: 1
+                        top: 1440
+                    }
+                    color: root.ink
+                    Accessible.name: "Time limit in minutes"
+                }
+                Label {
+                    text: "Memory (MiB)"
+                    color: root.muted
+                }
+                TextField {
+                    id: fieldMemory
+                    objectName: "launchMemory"
+                    Layout.fillWidth: true
+                    placeholderText: "default"
+                    placeholderTextColor: root.muted
+                    inputMethodHints: Qt.ImhDigitsOnly
+                    color: root.ink
+                    Accessible.name: "Memory limit in MiB"
+                }
+                Label {
+                    text: "CPU (% of one)"
+                    color: root.muted
+                }
+                TextField {
+                    id: fieldCpu
+                    objectName: "launchCpu"
+                    Layout.fillWidth: true
+                    placeholderText: "no cap"
+                    placeholderTextColor: root.muted
+                    inputMethodHints: Qt.ImhDigitsOnly
+                    color: root.ink
+                    Accessible.name: "CPU limit in percent of one CPU"
+                }
+            }
+            Caption {
+                objectName: "launchStatus"
+                visible: launcher.submitted && !!root.controller && root.controller.status !== ""
+                text: root.controller ? root.controller.status : ""
+                color: root.caution
+            }
+            RowLayout {
+                Button {
+                    text: "Cancel"
+                    onClicked: launcher.close()
+                }
+                Button {
+                    objectName: "launchConfirm"
+                    text: root.controller && root.controller.busy ? "Starting…" : "Start"
+                    enabled: !!root.controller && !root.controller.busy && fieldName.text.trim() !== ""
+                    onClicked: {
+                        launcher.submitted = true;
+                        root.controller.launch(fieldName.text, fieldHarness.currentText, fieldWorkspace.text, fieldCommand.text, fieldModel.text, fieldPrompt.text, {
+                            priority: fieldPriority.currentText,
+                            minutes: fieldMinutes.text,
+                            memoryMiB: fieldMemory.text,
+                            cpuPercent: fieldCpu.text
+                        });
+                    }
+                }
+            }
+        }
+        Connections {
+            target: root.controller
+            function onLaunched() {
+                launcher.close();
+                fieldName.clear();
+                fieldPrompt.clear();
+            }
+        }
+    }
+    Dialog {
+        id: stopConfirm
+        objectName: "stopConfirm"
+        parent: root.contentItem
+        anchors.centerIn: parent
+        modal: true
+        width: Math.min(480, root.width - 24)
+        property var record: null
+        function ask(session) {
+            record = session;
+            open();
+        }
+        onClosed: record = null
+        title: "Stop this session?"
+        contentItem: ColumnLayout {
+            Caption {
+                text: stopConfirm.record ? stopConfirm.record.spec.name + "\n" + stopConfirm.record.id + "\nIts processes and child sessions are cancelled." : ""
+                color: root.ink
+            }
+            RowLayout {
+                Button {
+                    text: "Cancel"
+                    onClicked: stopConfirm.close()
+                }
+                Button {
+                    objectName: "confirmStop"
+                    text: "Stop session"
+                    enabled: !!stopConfirm.record && !!root.controller && !root.controller.busy
+                    onClicked: {
+                        const id = stopConfirm.record.id;
+                        stopConfirm.close();
+                        root.controller.stop(id);
+                    }
+                }
+            }
         }
     }
     Dialog {
@@ -802,16 +1308,30 @@ ApplicationWindow {
         property var record: null
         onClosed: record = null
         property string answer: ""
-        function ask(item, choice) {
+        property string scope: "once"
+        function ask(item, choice, scopeChoice) {
             record = item;
             answer = choice;
+            scope = choice === "approve" && scopeChoice ? scopeChoice : "once";
             open();
         }
-        title: answer === "approve" ? "Approve this one action?" : "Deny this request?"
+        title: answer !== "approve" ? "Deny this request?" : scope === "once" ? "Approve this one action?" : "Approve for this " + scope + "?"
         contentItem: ColumnLayout {
             Caption {
                 text: decision.record ? decision.record.action + "\n" + decision.record.session + "\n" + decision.record.risk + " risk" : ""
                 color: root.ink
+            }
+            Caption {
+                visible: !!decision.record && !!decision.record.args
+                text: decision.record ? decision.record.args || "" : ""
+                font.family: "DejaVu Sans Mono"
+                font.pixelSize: 12
+                color: root.ink
+            }
+            Caption {
+                visible: decision.answer === "approve" && decision.scope !== "once"
+                text: "Later requests of the same kind and target in this " + decision.scope + " are allowed without asking, until the grant expires or you revoke it. Guard never widens it beyond the session's capabilities."
+                color: root.caution
             }
             RowLayout {
                 Button {
@@ -820,12 +1340,17 @@ ApplicationWindow {
                 }
                 Button {
                     objectName: "confirmDecision"
-                    text: decision.answer === "approve" ? "Approve once" : "Confirm denial"
+                    text: decision.answer !== "approve" ? "Confirm denial" : decision.scope === "once" ? "Approve once" : "Approve for " + decision.scope
                     enabled: !!decision.record && (decision.answer === "deny" || decision.record.clear) && review.current(decision.record) && root.guard.items.some(i => i.key === decision.record.key)
                     onClicked: {
                         const key = decision.record.key;
+                        const answer = decision.answer;
+                        const scope = decision.scope;
                         decision.close();
-                        root.guard.submit(key, decision.answer);
+                        if (scope === "once")
+                            root.guard.submit(key, answer);
+                        else
+                            root.guard.submitScoped(key, answer, scope);
                     }
                 }
             }

@@ -96,7 +96,34 @@ def smoke(client, agent, guard):
                 response="approve",
             )
             assert send(control, op="approve", response=response)["type"] == "error"
-            print("Guard and agentd passed approve, deny, replay and digest rejection")
+
+            def decide():
+                request["request_id"] = str(uuid.uuid4())
+                return send(control, op="decide", request=request)["decision"]
+
+            def drive(mode):
+                return subprocess.run(
+                    [client, state, mode], capture_output=True, timeout=12, check=True
+                ).stdout.decode()
+
+            # A session-scoped approval becomes a standing grant in Guard itself.
+            assert "approval" in decide()
+            assert "approval for this session" in drive("approve-session")
+            granted = decide()
+            assert granted["decision"] == "allow" and "approval" not in granted, granted
+            assert "grants 1" in drive("list")
+            assert "revoked" in drive("revoke")
+            assert "approval" in decide(), "revoked grant still applied"
+            # Pause withdraws the session's authority; resume restores it.
+            assert "paused the session" in drive("pause:" + session)
+            assert "paused 1" in drive("list")
+            assert decide()["decision"] == "deny"
+            assert "resumed" in drive("resume:" + session)
+            assert "approval" in decide()
+            print(
+                "Guard and agentd passed approve, deny, replay, digest rejection, "
+                "session grant, revoke, pause and resume"
+            )
         finally:
             for daemon in reversed(processes):
                 daemon.terminate()
