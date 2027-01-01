@@ -10,6 +10,7 @@ pub struct MockBackend {
 }
 
 impl MockBackend {
+    #[must_use]
     pub fn new(state: DaemonState) -> Self {
         Self { state }
     }
