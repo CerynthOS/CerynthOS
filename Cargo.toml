@@ -6,6 +6,7 @@ members = [
     "crates/cerynth-config",
     "crates/cerynth-ipc",
     "crates/cerynth-policy",
+    "crates/cerynth-security",
     "crates/cerynth-telemetry",
     "crates/cerynth-agent-api",
     "crates/cerynth-model-api",
@@ -17,14 +18,16 @@ members = [
     "crates/cerynth-agent-protocols",
     "services/cerynth-inferenced",
     "services/cerynthd",
+    "services/cerynth-guardd",
     "schedulers/cerynth-scx",
+    "schedulers/cerynth-scx-phase",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.99"
 authors = ["The CerynthOS Contributors"]
 
 [workspace.dependencies]

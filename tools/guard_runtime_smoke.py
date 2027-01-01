@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -144,6 +145,53 @@ def main():
             assert terminal(parent)["state"] == "cancelled"
             assert guard_rpc(control, {"op": "status"})["sessions"] == 0
 
+            # A parent whose spawn right needs the person: the child's start
+            # waits for the decision, then registers once with the approval.
+            gated = create(root / "gated", capabilities=[{"kind": "session.spawn", "target": "child",
+                                                           "mode": "approval", "limit": 2}],
+                           budget={"memory_max_bytes": 4 * 1024**3, "inference_concurrency": 4})
+            start(gated, "/usr/bin/sleep", ["60"])
+            spawn_results = {}
+            for answer in ("approve", "deny"):
+                kid = create(root / f"kid-{answer}", parent=gated)
+
+                def start_kid(kid=kid, answer=answer):
+                    try:
+                        spawn_results[answer] = start(kid, "/usr/bin/sleep", ["60"])
+                    except RuntimeError as error:
+                        spawn_results[answer] = error
+
+                worker = threading.Thread(target=start_kid)
+                worker.start()
+                deadline = time.monotonic() + 8
+                while True:
+                    waiting = [a for a in guard_rpc(control, {"op": "pending_approvals"})["approvals"]
+                               if a["action"]["kind"] == "session.spawn"]
+                    if waiting:
+                        break
+                    assert time.monotonic() < deadline, "no spawn approval was requested"
+                    time.sleep(0.05)
+                info = waiting[0]["approval"]
+                reply = guard_rpc(control, {"op": "approve", "response": {
+                    "schema": "cerynth.guard/v1alpha1", "approval_id": info["approval_id"],
+                    "digest": info["digest"], "response": answer, "scope": "once"}})
+                assert reply["type"] == "decision", reply
+                worker.join(20)
+                assert not worker.is_alive(), "child start did not return after the decision"
+                events = [e["reason"] for e in rpc(state, {"type": "status", "id": kid})["events"]]
+                assert "guard_spawn_approval_requested" in events, (events, spawn_results.get(answer))
+                if answer == "approve":
+                    assert not isinstance(spawn_results[answer], Exception), spawn_results[answer]
+                    assert "guard_spawn_approved" in events, events
+                    assert rpc(state, {"type": "status", "id": kid})["state"] == "running"
+                else:
+                    assert isinstance(spawn_results[answer], RuntimeError), spawn_results[answer]
+                    assert "guard_spawn_denied" in events, events
+                    assert terminal(kid)["state"] == "failed"
+            rpc(state, {"type": "stop", "id": gated})
+            assert terminal(gated)["state"] == "cancelled"
+            assert guard_rpc(control, {"op": "status"})["sessions"] == 0
+
             stop_process(guard)
             guard = None
             offline = create(root / "offline")
@@ -160,6 +208,7 @@ def main():
             report = {"kind": "p3-p2-real-guard-integration", "guard_revision": "e592fa47797179ad24a99fc76143be48191a7649",
                 "boundary": finished["boundary"], "profile_digest": finished["execution"]["guard_profile_digest"],
                 "checks": evidence, "child_escalation_denied": True, "child_before_parent_cleanup": True,
+                "spawn_approval_then_start": True, "spawn_denial_fails_child": True,
                 "unavailable_guard_no_fallback": True, "authorization_cleanup_verified": True,
                 "cloud_requests": 0, "limitations": ["This fixture covers offline generic commands; tools/native_guard_runtime_smoke.py covers the opt-in native inference gateway"]}
             output = Path(args.output)
