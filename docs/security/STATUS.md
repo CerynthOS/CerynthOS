@@ -47,7 +47,9 @@ CI runs the same evaluation in the `guard-security` job.
 | Session persistence across guardd restarts | **Done (new)** | `sessions.json`; sockets re-created; e2e "restart" |
 | Credential lifecycle (expiry, audience, helper-minted tokens, leases, revoke, rotation) | **Done (new)** | `vault.rs`; contract §Credentials; e2e "credentials" |
 | General domain egress (capability-scoped CONNECT, SSRF/rebinding blocked) | **Done (new)** | `egress.rs`, `egress.md`; e2e "exfiltration" |
-| Tool mediation client for harness hooks | **Done (new, P3 wires it)** | `cerynth-guard-hook` (generic + Claude Code PreToolUse); e2e "hook client" |
+| Tool mediation client for harness hooks | **Done, wired into agentd** | `cerynth-guard-hook` (generic, Claude Code PreToolUse, OpenCode plugin); agentd passes the hook to Claude Code and OpenCode; e2e "hook client" |
+| Spawn approval retry in agentd | **Done** | `agentd/src/guard.rs::await_spawn_approval`; `tools/guard_runtime_smoke.py` approves and denies a real child |
+| Dependency advisories | **Fixed except ruzstd** | serde_json 1.0.158, url 2.5.9, zbus 5.19.3, zvariant 5.15.3; ruzstd 0.8.3 comes from vendored `third_party/scx` (needs an scx update, scheduler owner) |
 | "Explain this decision" | **Done (new)** | `explain` op, `cerynth-guardctl explain`, console |
 | Policy templates | **Done (new)** | `packaging/guard/templates/` + `tests/templates.rs` |
 | Audit checkpoint sink (truncation with the head rewritten) | **Done (new)** | `audit_checkpoint_sink`, journald; `sink_detects_truncation_even_when_head_is_rewritten` |
@@ -87,12 +89,11 @@ idle-host numbers (7.9 ms / 34.0 ms for bwrap).
 
 ## Known limitations (honest list)
 
-- Non-git, non-egress decisions (`tool.exec`, `fs.*` outside mounts) are
-  **advisory** until P3 wires `cerynth-guard-hook` into each harness; even
-  then the harness must honour the hook. Mounts, seccomp, egress and
-  brokered pushes are enforced regardless.
-- Spawn approval needs P3's agentd to retry with `spawn_approval`; today it
-  treats the `decision` answer as an error (safe: no child is created).
+- Non-git, non-egress decisions (`tool.exec`, `fs.*` outside mounts) go
+  through `cerynth-guard-hook` for Claude Code and OpenCode sessions (agentd
+  wires the hook). For Codex and Hermes, which have no pre-tool hook, they
+  stay advisory. Mounts, seccomp, egress and brokered pushes are enforced
+  for every harness.
 - Pending approvals and grants are not persisted: a guardd restart asks
   again. Sessions, pauses and credential revocations are persisted.
 - CONNECT tunnels see destination and byte counts only (TLS end to end);

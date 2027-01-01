@@ -33,7 +33,16 @@ impl GuardClient {
     /// # Errors
     /// Timeouts, malformed responses and peer mismatch never grant permission.
     pub async fn request(&self, request: Value) -> Result<Value> {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        self.request_within(request, Duration::from_secs(3)).await
+    }
+
+    /// Like [`Self::request`] with a caller-chosen deadline, for calls that wait
+    /// on a person (`await_approval`).
+    ///
+    /// # Errors
+    /// Timeouts, malformed responses and peer mismatch never grant permission.
+    pub async fn request_within(&self, request: Value, deadline: Duration) -> Result<Value> {
+        tokio::time::timeout(deadline, async {
             let metadata = std::fs::symlink_metadata(&self.socket).context("Guard unavailable")?;
             let uid = nix::unistd::getuid().as_raw();
             ensure!(

@@ -177,6 +177,13 @@ usual delegation checks (known parent, spawn limit, capability and remote
 subset) still run first; an over-wide child is rejected before any approval
 is created. `spawn_approval` is an optional, additive field of `Registration`.
 
+agentd implements the retry (`services/cerynth-agentd/src/guard.rs`): it checks
+that the decision names the child's parent, records
+`guard_spawn_approval_requested`, waits with `await_approval` until the
+approval's expiry (at most 15 minutes), and then either registers once with
+`spawn_approval` (`guard_spawn_approved`) or fails the child's start
+(`guard_spawn_denied`) with nothing left registered in Guard.
+
 ## Pause and resume
 
 `pause_session` withdraws a session's authority until `resume_session`: every

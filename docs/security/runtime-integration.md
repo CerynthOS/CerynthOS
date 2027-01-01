@@ -62,21 +62,30 @@ the approval id. See the contract's "Spawn approval" section.
 Read-only workspaces: grant `fs.write` on `workspace` with mode `deny` for
 review or research sessions; the sandbox then mounts the workspace read-only.
 
-## For the runtime (P3): what to wire up
+## In the runtime (agentd): what is wired up
 
 - **Spawn approval retry**: on a `decision` answer to a child RegisterSession,
-  wait for the approval (subscribe, or `await_approval` on the trusted
-  socket), then repeat the identical registration with `spawn_approval`.
+  agentd waits on `await_approval` and repeats the identical registration with
+  `spawn_approval` (see the contract's "Spawn approval" section).
 - **Tool mediation through harness hooks**: every sandbox has
-  `$CERYNTH_GUARD_HOOK` (`/run/agent/cerynth-guard-hook`). Configure the
-  harness's pre-tool hook to call it:
-  - Claude Code: a `PreToolUse` hook running
-    `"$CERYNTH_GUARD_HOOK" claude-code`. It reads the hook JSON and prints
-    the `permissionDecision` (allow/deny), waiting up to 300 s for a person
-    to answer an approval.
+  `$CERYNTH_GUARD_HOOK` (`/run/agent/cerynth-guard-hook`). agentd configures
+  the harness to call it when Guard manages the session:
+  - Claude Code: started with `--settings` holding a `PreToolUse` hook that
+    runs `/run/agent/cerynth-guard-hook claude-code` for every tool. It reads
+    the hook JSON and prints the `permissionDecision`, waiting up to 300 s for
+    a person to answer an approval.
+  - OpenCode: a plugin mounted read-only at
+    `/home/agent/.config/opencode/plugin/cerynth-guard.js` calls
+    `cerynth-guard-hook opencode` in `tool.execute.before`; a refusal aborts
+    the tool call with Guard's reason.
+  - Codex and Hermes expose no pre-tool hook, so tool decisions stay advisory
+    for them; the sandbox, egress gateway and brokered pushes still apply.
   - Any other harness or script: `"$CERYNTH_GUARD_HOOK" decide <kind>
     <target> [--args JSON] [--task ID] [--wait SECS]`, which exits 0 allow,
     1 deny, 2 still pending.
+- **Task id**: a session created for a delegated task gets
+  `CERYNTH_TASK_ID=<task id>` in its sandbox, so "allow for this task"
+  approvals apply to that task only.
 
   Set `CERYNTH_TASK_ID` in the sandbox environment, or pass `--task`, so
   task-scoped grants apply. Hook decisions on `tool.exec` are advisory (the

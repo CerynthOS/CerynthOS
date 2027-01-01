@@ -8,6 +8,64 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
+/// Where Guard mounts its hook client inside every Guard sandbox.
+const GUARD_HOOK_IN_SANDBOX: &str = "/run/agent/cerynth-guard-hook";
+/// `OpenCode` loads global plugins from here (the sandbox home is `/home/agent`).
+const OPENCODE_PLUGIN_IN_SANDBOX: &str = "/home/agent/.config/opencode/plugin/cerynth-guard.js";
+/// Asks Guard before every `OpenCode` tool call; a refusal aborts the call.
+const OPENCODE_GUARD_PLUGIN: &str = r#"// Cerynth Guard for OpenCode: every tool call is checked by Guard first.
+import { spawnSync } from "node:child_process";
+export const CerynthGuard = async () => ({
+  "tool.execute.before": async (input, output) => {
+    const hook = process.env.CERYNTH_GUARD_HOOK;
+    if (!hook) throw new Error("Cerynth Guard is unavailable; tool call refused");
+    const run = spawnSync(hook, ["opencode"], {
+      input: JSON.stringify({ tool: input.tool, args: output.args ?? {} }),
+      encoding: "utf8",
+      timeout: 330000,
+    });
+    if (run.status !== 0) {
+      throw new Error((run.stderr || "").trim() || "Cerynth Guard refused this tool call");
+    }
+  },
+});
+"#;
+
+/// Claude Code settings that route every tool call through Guard first.
+fn claude_guard_settings() -> String {
+    json!({"hooks":{"PreToolUse":[{"matcher":"*","hooks":[
+        {"type":"command","command":format!("{GUARD_HOOK_IN_SANDBOX} claude-code"),"timeout":330}]}]}})
+    .to_string()
+}
+
+/// Harness arguments that make the harness ask Guard before each tool call.
+/// Codex and Hermes offer no pre-tool hook, so for them Guard's decisions on
+/// tool calls stay advisory; the sandbox, egress gateway and broker still apply.
+fn hook_arguments(harness: cerynth_agent_api::HarnessKind) -> Vec<String> {
+    match harness {
+        cerynth_agent_api::HarnessKind::ClaudeCode => {
+            vec!["--settings".into(), claude_guard_settings()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Extra sandbox options placed before the bwrap payload separator: the
+/// `OpenCode` plugin, and the task id for task-scoped approvals.
+fn insert_sandbox_options(argv: &mut Vec<String>, options: Vec<String>) -> Result<()> {
+    if options.is_empty() {
+        return Ok(());
+    }
+    let separator = argv
+        .iter()
+        .skip(1)
+        .position(|a| a == "--")
+        .map(|i| i + 1)
+        .context("Guard launch argv has no payload separator")?;
+    argv.splice(separator..separator, options);
+    Ok(())
+}
+
 fn accepted(response: &Value) -> bool {
     response["type"] == "ok"
 }
@@ -123,7 +181,14 @@ impl AgentService {
             "harness":session.spec.harness,"remotes":policy.remotes,
             // Lets Guard freeze the agent's processes when the user pauses it.
             "systemd_unit":plan.unit}});
-        let response = client.request(registration).await?;
+        let mut response = client.request(registration.clone()).await?;
+        if response["type"] == "decision" {
+            // The parent's spawn grant needs the person: nothing is registered
+            // yet. Wait for the answer, then register once with the approval.
+            response = self
+                .await_spawn_approval(session, &client, &response, registration)
+                .await?;
+        }
         if !accepted(&response) {
             // Explicit denial of this new UUID grants no authority. Transport
             // failure instead leaves cleanup pending because registration is unknown.
@@ -151,6 +216,7 @@ impl AgentService {
             |relative| PathBuf::from("/workspace").join(relative),
         );
         let mut cmd = vec![program.to_string_lossy().into_owned()];
+        cmd.extend(hook_arguments(session.spec.harness));
         cmd.extend(launch.args.clone());
         if policy.native_inference {
             cmd = native_command(plan, cmd);
@@ -159,6 +225,7 @@ impl AgentService {
             .request(json!({"op":"launch_profile","session_id":session.id,"cmd":cmd}))
             .await?;
         let mut argv = profile_arguments(&response)?;
+        insert_sandbox_options(&mut argv, self.sandbox_options(session)?)?;
         self.journal_guard_socket(session.id, &client, &mut argv)
             .await?;
         let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&argv)?));
@@ -175,6 +242,119 @@ impl AgentService {
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// Sandbox options for the harness's Guard hook and the session's task.
+    fn sandbox_options(&self, session: &Session) -> Result<Vec<String>> {
+        let mut options = Vec::new();
+        if session.spec.harness == cerynth_agent_api::HarnessKind::OpenCode {
+            let plugin = self.opencode_guard_plugin()?;
+            options.extend([
+                "--dir".into(),
+                "/home/agent/.config/opencode/plugin".into(),
+                "--ro-bind".into(),
+                plugin.to_string_lossy().into_owned(),
+                OPENCODE_PLUGIN_IN_SANDBOX.into(),
+            ]);
+        }
+        if let Some(task) = &session.spec.runtime.task {
+            options.extend([
+                "--setenv".into(),
+                "CERYNTH_TASK_ID".into(),
+                task.id.to_string(),
+            ]);
+        }
+        Ok(options)
+    }
+
+    /// The `OpenCode` Guard plugin, written once, owner-only, outside any workspace.
+    fn opencode_guard_plugin(&self) -> Result<PathBuf> {
+        use std::{
+            io::Write,
+            os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        };
+        let directory = self.directory.join("harness-profiles");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        let path = directory.join("opencode-guard.js");
+        if path.exists() {
+            let metadata = std::fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.is_file()
+                    && metadata.uid() == nix::unistd::getuid().as_raw()
+                    && metadata.mode() & 0o777 == 0o600
+                    && std::fs::read(&path)? == OPENCODE_GUARD_PLUGIN.as_bytes(),
+                "OpenCode Guard plugin changed"
+            );
+        } else {
+            let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+            file.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(OPENCODE_GUARD_PLUGIN.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&path)?;
+        }
+        Ok(path)
+    }
+
+    async fn await_spawn_approval(
+        &self,
+        session: &Session,
+        client: &GuardClient,
+        pending: &Value,
+        mut registration: Value,
+    ) -> Result<Value> {
+        let decision = &pending["decision"];
+        let approval_id: Uuid = serde_json::from_value(decision["approval"]["approval_id"].clone())
+            .context("Guard asked for spawn approval without an approval id")?;
+        // The spawn is the parent's action, so Guard's decision names the parent.
+        let parent = session
+            .spec
+            .runtime
+            .parent_id
+            .context("Guard asked a session without a parent for spawn approval")?;
+        ensure!(
+            decision["session_id"] == parent.to_string()
+                && decision["decision"] == "approval_required",
+            "invalid Guard spawn approval response"
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let expires = decision["approval"]["expires_at"].as_u64().unwrap_or(now);
+        // Guard resolves the wait at the approval's expiry at the latest.
+        let wait = std::time::Duration::from_secs(expires.saturating_sub(now).clamp(1, 900) + 5);
+        self.runtime.lock().await.registry.update(session.id, |s| {
+            Registry::record_event(s, "guard_spawn_approval_requested");
+            Ok(())
+        })?;
+        let answer = client
+            .request_within(
+                json!({"op":"await_approval","approval_id":approval_id}),
+                wait,
+            )
+            .await?;
+        let approved = answer["type"] == "decision"
+            && answer["decision"]["decision"] == "allow"
+            && answer["decision"]["approval"]["approval_id"] == approval_id.to_string();
+        self.runtime.lock().await.registry.update(session.id, |s| {
+            if approved {
+                Registry::record_event(s, "guard_spawn_approved");
+            } else {
+                // Guard registered nothing for this child, so nothing needs releasing.
+                s.execution.guard_cleanup_pending = s.execution.native_guard_unit.is_some();
+                Registry::record_event(s, "guard_spawn_denied");
+            }
+            Ok(())
+        })?;
+        ensure!(
+            approved,
+            "the person denied starting this agent, or the request expired"
+        );
+        registration["registration"]["spawn_approval"] = json!(approval_id);
+        client.request(registration).await
     }
 
     async fn journal_guard_socket(
@@ -422,5 +602,55 @@ impl AgentService {
         self.release_model_residency().await?;
         self.release_resources().await?;
         self.session_records(Some(id)).await
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+
+    #[test]
+    fn claude_code_gets_a_pre_tool_hook_and_others_do_not() {
+        let args = hook_arguments(cerynth_agent_api::HarnessKind::ClaudeCode);
+        assert_eq!(args[0], "--settings");
+        let settings: Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/run/agent/cerynth-guard-hook claude-code"
+        );
+        assert_eq!(
+            hook_arguments(cerynth_agent_api::HarnessKind::Codex),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            hook_arguments(cerynth_agent_api::HarnessKind::OpenCode),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn sandbox_options_go_before_the_payload() {
+        let mut argv: Vec<String> = [
+            "/usr/bin/bwrap",
+            "--ro-bind",
+            "/a",
+            "/a",
+            "--",
+            "/run/agent/cerynth-guard-exec",
+            "--",
+            "x",
+        ]
+        .map(String::from)
+        .to_vec();
+        insert_sandbox_options(
+            &mut argv,
+            vec!["--setenv".into(), "CERYNTH_TASK_ID".into(), "t".into()],
+        )
+        .unwrap();
+        assert_eq!(argv[4..8], ["--setenv", "CERYNTH_TASK_ID", "t", "--"]);
+        assert_eq!(argv.last().unwrap(), "x");
+        let mut no_separator: Vec<String> = vec!["/usr/bin/bwrap".into()];
+        assert!(insert_sandbox_options(&mut no_separator, vec!["--dir".into()]).is_err());
+        assert!(OPENCODE_GUARD_PLUGIN.contains("tool.execute.before"));
     }
 }

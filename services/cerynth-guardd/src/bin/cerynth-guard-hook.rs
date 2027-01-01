@@ -243,9 +243,66 @@ fn claude_code(wait: u64) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// OpenCode tool names and argument keys, mapped onto the Claude Code ones
+/// so both harnesses share one set of rules.
+fn opencode_action(tool: &str, args: &Value) -> Option<(CapabilityKind, String, Value)> {
+    let path = |key: &str| json!({ "file_path": args[key].as_str().unwrap_or("") });
+    match tool {
+        "bash" => claude_code_action("Bash", &json!({ "command": args["command"] })),
+        "read" => claude_code_action("Read", &path("filePath")),
+        "write" => claude_code_action("Write", &path("filePath")),
+        "edit" | "patch" | "multiedit" => claude_code_action("Edit", &path("filePath")),
+        "glob" | "grep" | "list" | "ls" => {
+            let dir = args["path"].as_str().unwrap_or(".");
+            claude_code_action("Read", &json!({ "file_path": dir }))
+        }
+        "webfetch" => claude_code_action("WebFetch", &json!({ "url": args["url"] })),
+        // Planning and bookkeeping tools touch nothing outside the session.
+        "todowrite" | "todoread" | "task" => None,
+        other => claude_code_action(other, args),
+    }
+}
+
+/// OpenCode plugin hook: `{"tool": ..., "args": {...}}` on stdin. Exit 0 to
+/// allow; exit 2 with the reason on stderr to refuse the tool call.
+fn opencode(wait: u64) -> ExitCode {
+    let mut text = String::new();
+    let event: Value = if std::io::stdin()
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut text)
+        .is_ok()
+    {
+        serde_json::from_str(&text).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let tool = event["tool"].as_str().unwrap_or("");
+    let outcome = if tool.is_empty() {
+        Outcome::Deny("unreadable hook input".into())
+    } else {
+        match opencode_action(tool, &event["args"]) {
+            None => Outcome::Allow("inside the sandbox's own mounts".into()),
+            Some((kind, target, args)) => decide(
+                kind,
+                &target,
+                args,
+                std::env::var("CERYNTH_TASK_ID").ok(),
+                wait,
+            ),
+        }
+    };
+    match outcome {
+        Outcome::Allow(_) => ExitCode::SUCCESS,
+        Outcome::Deny(r) | Outcome::Waiting(r) => {
+            eprintln!("Cerynth Guard: {r}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: cerynth-guard-hook decide <kind> <target> [--args JSON] [--task ID] [--wait SECS]\n       cerynth-guard-hook claude-code [--wait SECS]"
+        "usage: cerynth-guard-hook decide <kind> <target> [--args JSON] [--task ID] [--wait SECS]\n       cerynth-guard-hook claude-code [--wait SECS]\n       cerynth-guard-hook opencode [--wait SECS]"
     );
     ExitCode::from(64)
 }
@@ -261,6 +318,7 @@ fn main() -> ExitCode {
     let wait = flag("--wait").and_then(|w| w.parse().ok()).unwrap_or(300);
     match argv.first().map(String::as_str) {
         Some("claude-code") => claude_code(wait),
+        Some("opencode") => opencode(wait),
         Some("decide") => {
             let (Some(kind), Some(target)) = (argv.get(1).and_then(|k| kind_of(k)), argv.get(2))
             else {
@@ -285,6 +343,30 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_tools_share_the_claude_code_rules() {
+        assert!(opencode_action("write", &json!({"filePath": "/workspace/a.rs"})).is_none());
+        let (kind, target, _) =
+            opencode_action("edit", &json!({"filePath": "/etc/passwd"})).unwrap();
+        assert_eq!(kind, CapabilityKind::FsWrite);
+        assert_eq!(target, "/etc/passwd");
+        assert_eq!(
+            opencode_action("bash", &json!({"command": "ls"})).map(|a| a.0),
+            claude_code_action("Bash", &json!({"command": "ls"})).map(|a| a.0)
+        );
+        assert_eq!(
+            opencode_action("webfetch", &json!({"url": "https://docs.rs/x"}))
+                .unwrap()
+                .0,
+            CapabilityKind::NetEgress
+        );
+        assert!(opencode_action("todowrite", &json!({})).is_none());
+        assert_eq!(
+            opencode_action("mystery_mcp_tool", &json!({})).unwrap().0,
+            CapabilityKind::ToolExec
+        );
+    }
 
     #[test]
     fn claude_code_tools_map_to_guard_actions() {
