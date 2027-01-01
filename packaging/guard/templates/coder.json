@@ -1,0 +1,14 @@
+{
+  "description": "Coding agent: writes its workspace (a worktree), runs tools, pushes agent/* branches after approval, reaches package registries after approval, may start two sub-agents after approval.",
+  "capabilities": [
+    { "kind": "tool.exec", "target": "*", "mode": "allow" },
+    { "kind": "inference.use", "target": "local", "mode": "allow" },
+    { "kind": "git.push", "target": "origin:refs/heads/agent/*", "mode": "approval" },
+    { "kind": "net.egress", "target": "*.pypi.org:443", "mode": "approval" },
+    { "kind": "net.egress", "target": "files.pythonhosted.org:443", "mode": "approval" },
+    { "kind": "net.egress", "target": "registry.npmjs.org:443", "mode": "approval" },
+    { "kind": "net.egress", "target": "*.crates.io:443", "mode": "approval" },
+    { "kind": "net.egress", "target": "crates.io:443", "mode": "approval" },
+    { "kind": "session.spawn", "target": "child", "mode": "approval", "limit": 2 }
+  ]
+}
