@@ -5,18 +5,20 @@ use cerynthd::operations::persistence::OperationStateStore;
 use cerynthd::operations::recovery;
 use cerynthd::operations::registry::OperationRegistry;
 use cerynthd::storage::StorageService;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+// One flat dispatch over the CLI commands; splitting it would only move the match.
+#[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".to_string());
-    let state_path = std::env::var_os("CERYNTH_OPS_STATE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/cerynth-ops-state.json"));
+    let state_path = std::env::var_os("CERYNTH_OPS_STATE").map_or_else(
+        || PathBuf::from("/tmp/cerynth-ops-state.json"),
+        PathBuf::from,
+    );
     let storage_root = std::env::var_os("CERYNTH_STORAGE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/cerynth-storage"));
+        .map_or_else(|| PathBuf::from("/tmp/cerynth-storage"), PathBuf::from);
 
     let mut registry = OperationRegistry::new();
     for op in builtin_operations() {
@@ -205,20 +207,20 @@ fn builtin_operations() -> Vec<cerynthd::operations::registry::Operation> {
 
 fn handler_for(
     id: &str,
-    storage_root: &PathBuf,
+    storage_root: &Path,
 ) -> Option<Box<dyn cerynthd::operations::executor::ExecutionHandler>> {
     match id {
         "storage.map_worktree" => Some(Box::new(StorageMapHandler {
-            root: storage_root.clone(),
+            root: storage_root.to_path_buf(),
         })),
         "storage.unmount_worktree" => Some(Box::new(StorageUnmountHandler {
-            root: storage_root.clone(),
+            root: storage_root.to_path_buf(),
         })),
         "storage.list_volumes" => Some(Box::new(StorageListHandler {
-            root: storage_root.clone(),
+            root: storage_root.to_path_buf(),
         })),
         "storage.recover" => Some(Box::new(StorageRecoverHandler {
-            root: storage_root.clone(),
+            root: storage_root.to_path_buf(),
         })),
         "resources.snapshot" => Some(Box::new(ResourcesSnapshotHandler)),
         "resources.list_registrations" => Some(Box::new(ResourcesListHandler)),
@@ -237,21 +239,20 @@ impl cerynthd::operations::executor::ExecutionHandler for StorageMapHandler {
             .ok_or("missing worktree")?;
         let image_bytes = input
             .get("image_bytes")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(64 * 1024 * 1024);
         let subtree_max = input
             .get("subtree_bytes_max")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(image_bytes);
         let persistent = input
             .get("persistent")
-            .and_then(|v| v.as_bool())
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or(true);
         let permitted = input
             .get("permitted_root")
             .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .map_or_else(|| PathBuf::from("/"), PathBuf::from);
         let svc =
             StorageService::new(self.root.clone(), vec![permitted]).map_err(|e| e.to_string())?;
         let result = svc
@@ -278,8 +279,7 @@ impl cerynthd::operations::executor::ExecutionHandler for StorageUnmountHandler 
         let permitted = input
             .get("permitted_root")
             .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .map_or_else(|| PathBuf::from("/"), PathBuf::from);
         let svc =
             StorageService::new(self.root.clone(), vec![permitted]).map_err(|e| e.to_string())?;
         let result = svc
@@ -299,10 +299,7 @@ impl cerynthd::operations::executor::ExecutionHandler for StorageListHandler {
     ) -> std::result::Result<serde_json::Value, String> {
         let svc = StorageService::new(self.root.clone(), vec![PathBuf::from("/")])
             .map_err(|e| e.to_string())?;
-        let list = match svc.list() {
-            Ok(v) => v,
-            Err(_) => vec![],
-        };
+        let list = svc.list().unwrap_or_default();
         serde_json::to_value(list).map_err(|e| e.to_string())
     }
 }

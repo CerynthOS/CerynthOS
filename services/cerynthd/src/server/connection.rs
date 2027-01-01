@@ -11,6 +11,11 @@ use crate::{backend::SharedBackend, handlers::handle_request, paths::state_path}
 
 use super::codec::{decode_request, encode_response};
 
+/// Serve one client connection until it closes.
+///
+/// # Errors
+///
+/// Returns an error if reading from or writing to the socket fails.
 pub async fn handle_connection(stream: UnixStream, backend: SharedBackend) -> std::io::Result<()> {
     // Unix stream reads may split a JSON frame anywhere. Bound the complete
     // frame and its total read time, including clients sending one byte slowly.
