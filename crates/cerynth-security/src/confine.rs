@@ -53,7 +53,7 @@ pub fn apply_landlock(ro: &[PathBuf], rw: &[PathBuf]) -> anyhow::Result<Landlock
 /// crashing (a few tools fall back cleanly, e.g. glibc without io_uring).
 #[must_use]
 pub fn denied_syscalls() -> Vec<(i64, &'static str)> {
-    vec![
+    let common = [
         (libc::SYS_bpf, "bpf"),
         (libc::SYS_keyctl, "keyctl"),
         (libc::SYS_add_key, "add_key"),
@@ -90,14 +90,18 @@ pub fn denied_syscalls() -> Vec<(i64, &'static str)> {
         (libc::SYS_reboot, "reboot"),
         (libc::SYS_acct, "acct"),
         (libc::SYS_quotactl, "quotactl"),
-        (libc::SYS_iopl, "iopl"),
-        (libc::SYS_ioperm, "ioperm"),
         (libc::SYS_syslog, "syslog"),
         (libc::SYS_settimeofday, "settimeofday"),
         (libc::SYS_clock_settime, "clock_settime"),
         (libc::SYS_clock_adjtime, "clock_adjtime"),
         (libc::SYS_adjtimex, "adjtimex"),
-    ]
+    ];
+    // Port I/O exists only on x86; arm64 and others have no such syscalls.
+    #[cfg(target_arch = "x86_64")]
+    let arch_specific = [(libc::SYS_iopl, "iopl"), (libc::SYS_ioperm, "ioperm")];
+    #[cfg(not(target_arch = "x86_64"))]
+    let arch_specific: [(i64, &str); 0] = [];
+    common.into_iter().chain(arch_specific).collect()
 }
 
 const CLONE_NS_FLAGS: &[u64] = &[

@@ -38,6 +38,8 @@ CI runs the same evaluation in the `guard-security` job.
 | Security regression tests in CI | **Done (new)** | `.github/workflows/ci.yml` job `guard-security` |
 | GPU confinement (grant / no grant) | **Done (new)** | adversarial §GPU: no device without `gpu.use`; render node opened with it on an Intel Arc host |
 | Approval UI for testing (stand-in for P4's Security Center) | **Done (new)** | `apps/cerynth-console` + `test_console.py` (spawn approval end to end over real sockets) |
+| Desktop Approval Center (P4) using Guard's scopes, grants and pause | **Done on `feat/person4-desktop`** | `apps/cerynth-observer/approvals.cpp`; `guard_smoke.py` checks a session grant, revoke, pause and resume against the real guardd |
+| arm64 build | **Fixed** | `iopl`/`ioperm` are x86-64 only (`confine.rs`); `cerynth-security` checked and linted for `aarch64-unknown-linux-gnu`; an ARM VM run is still to do |
 | Run the suites on the Cerynth kernel | **Done** | `scripts/guard/vm-evaluate.sh`; Cerynth VM, kernel 7.1.0+, see below |
 | Security regression job proven on GitHub | **Done** | PR #14, `guard-security` pass (Ubuntu 24.04, kernel 7.0 azure, bwrap 0.9.0) |
 | Scoped approvals (once / task / session, narrowed target, TTL, revoke) | **Done (new)** | contract §Approval flow; `state.rs` grant tests; console scope selector |
